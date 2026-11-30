@@ -33,14 +33,29 @@ struct LLMEndpointConfig {
     var apiKey: String
     var model: String
     let explanationStyle: ExplanationStyle
+    /// 释义输出语言（auto = 沿用模板自身的语言规则）
+    let outputLanguage: OutputLanguage
+    /// 用户自定义提示词：附加在模板系统提示词之后的额外要求（已去首尾空白）
+    let customPrompt: String
 
     /// apiKey 统一清洗：粘贴混入的换行/空白会让 CFNetwork 静默丢弃 Authorization 头，
     /// 在装配端点时剥掉，划词/测试/ping 各 Provider 无需各自防御
-    init(baseURL: String, apiKey: String, model: String, explanationStyle: ExplanationStyle = .technical) {
+    init(
+        baseURL: String, apiKey: String, model: String,
+        explanationStyle: ExplanationStyle = .technical,
+        outputLanguage: OutputLanguage = .auto, customPrompt: String = ""
+    ) {
         self.baseURL = baseURL
         self.apiKey = LLMProviderSupport.sanitizedAPIKey(apiKey)
         self.model = model
         self.explanationStyle = explanationStyle
+        self.outputLanguage = outputLanguage
+        self.customPrompt = customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 实际发送的系统提示词：模板 + 输出语言约束 + 自定义要求，各协议 Provider 统一取这里
+    var systemPrompt: String {
+        explanationStyle.systemPrompt(outputLanguage: outputLanguage, customPrompt: customPrompt)
     }
 }
 

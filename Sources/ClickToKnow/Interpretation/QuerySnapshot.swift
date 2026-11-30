@@ -16,6 +16,9 @@ struct QuerySnapshot: Equatable {
     /// 本次查询是否真的走 LLM。缺密钥且供应商要求鉴权时为 false → 回落系统词典
     let usesLLM: Bool
     let explanationStyle: ExplanationStyle
+    /// 释义输出语言与自定义提示词：与模板一样参与缓存键/历史指纹，中途修改不影响在途查询
+    let outputLanguage: OutputLanguage
+    let customPrompt: String
     let streamsResults: Bool
     private let sendsContext: Bool
 
@@ -29,7 +32,9 @@ struct QuerySnapshot: Equatable {
     init(
         profileID: UUID?, apiProtocol: APIProtocol, baseURL: String, model: String, apiKey: String,
         localDictionaryOnly: Bool = false, sendsContext: Bool = true,
-        explanationStyle: ExplanationStyle = .technical, streamsResults: Bool = true
+        explanationStyle: ExplanationStyle = .technical,
+        outputLanguage: OutputLanguage = .auto, customPrompt: String = "",
+        streamsResults: Bool = true
     ) {
         let sanitizedKey = LLMProviderSupport.sanitizedAPIKey(apiKey)
         self.profileID = profileID
@@ -42,6 +47,8 @@ struct QuerySnapshot: Equatable {
             && AppConfig.llmStatus(baseURL: baseURL, apiKey: sanitizedKey, model: model) == .ready
         self.sendsContext = sendsContext
         self.explanationStyle = explanationStyle
+        self.outputLanguage = outputLanguage
+        self.customPrompt = customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         self.streamsResults = streamsResults
     }
 

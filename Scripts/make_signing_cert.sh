@@ -16,7 +16,7 @@ KEYCHAIN="${KEYCHAIN:-$HOME/Library/Keychains/login.keychain-db}"
 DAYS="${DAYS:-3650}"
 
 if security find-identity -v -p codesigning 2>/dev/null | grep -qF "$CERT_NAME"; then
-    echo "签名身份已存在：$CERT_NAME（无需重复创建）"
+    echo "签名身份已存在：${CERT_NAME}（无需重复创建）"
     exit 0
 fi
 
@@ -28,7 +28,7 @@ trap 'rm -rf "$WORK"' EXIT
 # 私钥导出密码只用一次，落在临时目录，脚本结束即删
 PASS="$(openssl rand -hex 16)"
 
-echo "==> 生成自签名证书：$CERT_NAME（有效期 ${DAYS} 天）"
+echo "==> 生成自签名证书：${CERT_NAME}（有效期 ${DAYS} 天）"
 openssl req -x509 -newkey rsa:2048 -nodes -days "$DAYS" \
     -keyout "$WORK/key.pem" -out "$WORK/cert.pem" \
     -subj "/CN=$CERT_NAME" \
@@ -46,7 +46,7 @@ if ! security add-trusted-cert -r trustRoot -p codeSign -k "$KEYCHAIN" "$WORK/ce
     cat >&2 <<EOF
 
 自动添加信任失败，手动做一次即可：
-  1. 打开「钥匙串访问」→ 左侧「登录」→「证书」分类，找到「$CERT_NAME」
+  1. 打开「钥匙串访问」→ 左侧「登录」→「证书」分类，找到「${CERT_NAME}」
   2. 双击打开 → 展开「信任」→「代码签名」选择「始终信任」→ 关闭窗口并输入登录密码
   3. 重新运行本脚本验证
 EOF

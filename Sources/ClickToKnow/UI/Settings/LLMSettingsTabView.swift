@@ -6,7 +6,12 @@ import SwiftUI
 @MainActor
 struct LLMSettingsTabView: View {
     @State private var explanationStyle = AppConfig.shared.explanationStyle
+    @State private var outputLanguage = AppConfig.shared.outputLanguage
     @State private var streamsResults = AppConfig.shared.streamsLLMResults
+    /// 自定义提示词摘要（弹窗保存/关闭后从 AppConfig 重新拉取）
+    @State private var customPrompt = AppConfig.shared.customPrompt
+    /// 自定义提示词编辑弹窗
+    @State private var customPromptEditorPresented = false
     @EnvironmentObject private var statusModel: AppStatusModel
 
     /// 已配置的 API 列表（保存/删除/切换后从 AppConfig 重新拉取）
@@ -16,8 +21,10 @@ struct LLMSettingsTabView: View {
     @State private var editorTarget: EditorTarget?
     /// 待确认删除的配置
     @State private var pendingDeletion: APIProfile?
-    /// 操作结果提示（保存/切换/删除）
+    /// 操作结果提示（保存/切换/删除/授权）
     @State private var notice: String?
+    /// notice 是否为错误（错误红色，普通提示次要色）
+    @State private var noticeIsError = false
 
     /// 弹窗身份：每次打开都生成新 id，保证「同一配置连续编辑」也能重新呈现
     private struct EditorTarget: Identifiable {
@@ -26,14 +33,24 @@ struct LLMSettingsTabView: View {
     }
 
     var body: some View {
+        // 一次性计算待授权列表：横幅与结论卡共用，避免 body 每次渲染重复全量扫描
+        let pendingAuthorization = authorizationPendingProfiles
         Form {
             Section {
                 statusCard
                 if let notice {
                     Text(notice)
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(noticeIsError ? Color.red : Color.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            // 重装后密钥需要重新授权：把入口从「编辑弹窗里的小按钮」提到页面顶部，
+            // 一次系统授权即恢复全部配置（钥匙串已聚合为单条目存储）
+            if !pendingAuthorization.isEmpty {
+                Section {
+                    authorizationBanner(pendingAuthorization)
                 }
             }
 
@@ -44,6 +61,27 @@ struct LLMSettingsTabView: View {
                     }
                 }
                 .onChange(of: explanationStyle) { AppConfig.shared.explanationStyle = $0 }
+                Picker("输出语言", selection: $outputLanguage) {
+                    ForEach(OutputLanguage.allCases) { language in
+                        Text(language.title).tag(language)
+                    }
+                }
+                .onChange(of: outputLanguage) { AppConfig.shared.outputLanguage = $0 }
+                .help("「跟随模板」沿用模板自身的语言规则；显式语言对翻译模板是目标语言。")
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("自定义提示词")
+                        Text(customPromptSummary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer()
+                    Button("编辑…") { customPromptEditorPresented = true }
+                        .neutralActionStyle()
+                }
+                .help("附加在所选模板之后的额外要求，不会替换模板。")
                 Toggle("流式显示释义", isOn: $streamsResults)
                     .onChange(of: streamsResults) { AppConfig.shared.streamsLLMResults = $0 }
                     .help("如果 API 端点或代理仅支持整包响应，可关闭此项。")
@@ -63,6 +101,7 @@ struct LLMSettingsTabView: View {
                 } label: {
                     Label("添加 API 配置…", systemImage: "plus")
                 }
+                .neutralActionStyle()
                 .help("新建一套端点 / 模型配置")
             }
         }
@@ -80,6 +119,15 @@ struct LLMSettingsTabView: View {
                 handleSaved(result)
             }
         }
+        .sheet(isPresented: $customPromptEditorPresented, onDismiss: {
+            customPrompt = AppConfig.shared.customPrompt
+        }) {
+            CustomPromptEditorSheet {
+                notice = AppConfig.shared.customPrompt.isEmpty
+                    ? "已清除自定义提示词，下次查询恢复模板默认行为。"
+                    : "自定义提示词已更新，下次查询即生效。"
+            }
+        }
         .confirmationDialog(
             deletionTitle,
             isPresented: Binding(
@@ -91,11 +139,17 @@ struct LLMSettingsTabView: View {
             Button("删除", role: .destructive) { removeProfile(profile) }
             Button("取消", role: .cancel) {}
         } message: { _ in
-            Text("该配置的钥匙串密钥会一并删除。")
+            Text("该配置及其已保存的 API Key 将被永久删除，无法恢复。")
         }
     }
 
     // MARK: - 当前使用结论卡
+
+    /// 自定义提示词行内摘要：未设置给中性说明，已设置显示首行内容
+    private var customPromptSummary: String {
+        guard !customPrompt.isEmpty else { return "未设置（可选）" }
+        return customPrompt.components(separatedBy: .newlines).first { !$0.isEmpty } ?? customPrompt
+    }
 
     private var activeProfile: APIProfile? {
         AppConfig.shared.activeProfile
@@ -116,14 +170,65 @@ struct LLMSettingsTabView: View {
             }
             Spacer(minLength: 8)
             if let activeProfile, statusModel.llmStatus != .ready {
-                Button(statusModel.keySource == .keychainNeedsAuthorization ? "去授权" : "补全配置") {
-                    editorTarget = EditorTarget(profile: activeProfile)
+                if statusModel.keySource == .keychainNeedsAuthorization {
+                    // 一键就地授权，不再让用户钻进编辑弹窗找小按钮
+                    Button("一键授权密钥") { authorizeAll() }
+                        .repairActionStyle()
+                } else {
+                    Button("补全配置") { editorTarget = EditorTarget(profile: activeProfile) }
+                        .buttonStyle(.borderedProminent)
                 }
             } else if activeProfile == nil {
                 Button("添加配置") { editorTarget = EditorTarget(profile: nil) }
+                    .buttonStyle(.borderedProminent)
             }
         }
         .padding(.vertical, 4)
+    }
+
+    // MARK: - 密钥授权横幅
+
+    /// 需要授权密钥的配置（环境变量密钥对所有配置优先生效，此时无需授权）
+    private var authorizationPendingProfiles: [APIProfile] {
+        guard !AppConfig.shared.apiKeyFromEnvironment else { return [] }
+        return profiles.filter { AppConfig.shared.storedKeySource(for: $0) == .keychainNeedsAuthorization }
+    }
+
+    /// 顶部醒目横幅：讲清「为什么弹授权、点哪里、选什么」，小白也能一步完成
+    private func authorizationBanner(_ pending: [APIProfile]) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "lock.shield.fill")
+                .font(.system(size: 24))
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("已存密钥需要授权（\(pending.count) 个配置）")
+                    .font(.headline)
+                Text("重新安装后，macOS 需要您重新授权一次才能读取已保存的密钥。点右侧按钮，在系统弹窗中选择「始终允许」，全部配置一次恢复，无需挨个授权。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Button {
+                authorizeAll()
+            } label: {
+                Label("授权访问密钥", systemImage: "key.fill")
+            }
+            .repairActionStyle()
+            .help("系统弹出钥匙串授权框时选「始终允许」，对所有配置生效")
+        }
+        .padding(.vertical, 4)
+    }
+
+    /// 一键授权全部配置：聚合存储下系统只弹一次授权框
+    private func authorizeAll() {
+        let authorized = AppConfig.shared.authorizeAllAPIKeys()
+        reload()
+        statusModel.refresh()
+        notice = authorized
+            ? "密钥授权完成，全部配置已恢复可用。"
+            : "授权未完成：请在系统弹窗中选择「允许」或「始终允许」后重试。"
+        noticeIsError = !authorized
     }
 
     private var cardIcon: String {
@@ -250,10 +355,10 @@ struct LLMSettingsTabView: View {
                 pendingDeletion = profile
             } label: {
                 Image(systemName: "trash")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.red)
             }
             .buttonStyle(.plain)
-            .help("删除该配置（连同其密钥）")
+            .help("删除该配置（连同其密钥），需二次确认")
         }
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -318,6 +423,7 @@ struct LLMSettingsTabView: View {
             text += "。API Key 仅在本次运行中有效。"
         }
         notice = text
+        noticeIsError = false
         statusModel.refresh()
     }
 
@@ -327,6 +433,7 @@ struct LLMSettingsTabView: View {
         AppConfig.shared.activeProfileID = profile.id
         reload()
         notice = "已切换当前使用的 API：「\(profile.model)」"
+        noticeIsError = false
         statusModel.refresh()
     }
 
@@ -336,6 +443,7 @@ struct LLMSettingsTabView: View {
         let wasActive = isActive(profile)
         guard config.deleteProfile(id: profile.id) else {
             notice = "无法确认密钥已删除。请授权访问钥匙串后重试。"
+            noticeIsError = true
             return
         }
         reload()
@@ -348,6 +456,7 @@ struct LLMSettingsTabView: View {
         } else {
             notice = "已删除「\(profile.model)」"
         }
+        noticeIsError = false
         statusModel.refresh()
     }
 }

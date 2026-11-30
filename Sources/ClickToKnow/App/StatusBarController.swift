@@ -61,6 +61,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         historyItem.target = self
         historyItem.action = #selector(openHistory(_:))
+        // ⌘Y 展示用：状态栏菜单不参与快捷键分发，实际由主菜单同名条目承接
+        historyItem.keyEquivalent = "y"
         menu.addItem(historyItem)
 
         menu.addItem(.separator())
@@ -155,8 +157,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// 历史记录（生词本）窗口：懒创建复用
-    @objc private func openHistory(_ sender: Any?) {
+    /// 历史记录（生词本）窗口：懒创建复用；菜单栏条目与主菜单 ⌘Y 共用此入口
+    @objc func openHistory(_ sender: Any?) {
         if historyWindowController == nil {
             historyWindowController = HistoryWindowController()
         }

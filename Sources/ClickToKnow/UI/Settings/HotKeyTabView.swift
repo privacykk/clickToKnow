@@ -78,6 +78,7 @@ struct HotKeyTabView: View {
                             self.pendingBinding = nil
                             errorMessage = nil
                         }
+                        .neutralActionStyle()
                         Button(isSameAsCurrent(pendingBinding) ? "已生效" : "应用") {
                             apply(pendingBinding)
                         }
@@ -106,6 +107,7 @@ struct HotKeyTabView: View {
                     successMessage = nil
                     apply(CarbonKeyTranslator.defaultBinding)
                 }
+                .neutralActionStyle()
                 .disabled(statusModel.hotKeyBinding == CarbonKeyTranslator.defaultBinding && pendingBinding == nil)
 
                 Text("若组合被系统或其他应用占用，应用会失败并自动保留原绑定，不会把热键改没。")

@@ -12,6 +12,12 @@ final class ResultPopover: NSObject {
     private let panel: NSPanel
     /// 圆角容器（同时承担悬停检测与背景拖动）
     private let container: HoverDetectingView
+    /// 半透明材质背景：系统 popover 质感，亮暗外观自适应（容器 layer 只留圆角与描边）
+    private let backdrop = NSVisualEffectView()
+    /// 词条标题行：词条 + 来源徽标；无结果时（查询中/失败提示）隐藏
+    private let headerLabel = NSTextField(labelWithString: "")
+    /// 正文与动作条之间的分隔线
+    private let separator = NSBox()
     private let scrollView: NSScrollView
     /// 释义内容承载（Markdown 渲染结果直接设置）
     private let textView: NSTextView
@@ -53,6 +59,9 @@ final class ResultPopover: NSObject {
     /// 顶部握把区高度与它与正文的间距（拖动入口，视觉上是一条居中的握把）
     private static let handleHeight: CGFloat = 14
     private static let handleSpacing: CGFloat = 6
+    /// 词条标题行高度与它和正文的间距（仅有结果时占据）
+    private static let headerHeight: CGFloat = 20
+    private static let headerSpacing: CGFloat = 6
 
     /// 组装面板、滚动视图、文本视图与悬停容器
     override init() {
@@ -95,11 +104,26 @@ final class ResultPopover: NSObject {
         super.init()
         container.wantsLayer = true
         container.layer?.cornerRadius = 12
+        container.layer?.masksToBounds = true
         container.layer?.borderWidth = 0.5
+        // 材质背景垫在最底层，随容器尺寸伸缩；圆角由容器 masksToBounds 裁出
+        backdrop.material = .popover
+        backdrop.blendingMode = .behindWindow
+        backdrop.state = .active
+        backdrop.frame = container.bounds
+        backdrop.autoresizingMask = [.width, .height]
+        container.addSubview(backdrop)
         applyAppearance()
         container.onHover = { [weak self] hovering in
             self?.hoverChanged(hovering)
         }
+        headerLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        headerLabel.lineBreakMode = .byTruncatingTail
+        headerLabel.maximumNumberOfLines = 1
+        headerLabel.isHidden = true
+        container.addSubview(headerLabel)
+        separator.boxType = .separator
+        container.addSubview(separator)
         container.addSubview(scrollView)
         configureToolbar()
         container.addSubview(toolbar)
@@ -122,9 +146,9 @@ final class ResultPopover: NSObject {
         NotificationCenter.default.removeObserver(self)
     }
 
-    /// 跟随系统亮暗外观：cgColor 是快照，弹窗生命周期短（≤25s），每次展示时刷新一次即可
+    /// 跟随系统亮暗外观：背景交给材质视图自适应，这里只刷新描边快照与握把重绘
     private func applyAppearance() {
-        container.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        container.layer?.backgroundColor = NSColor.clear.cgColor
         container.layer?.borderColor = NSColor.separatorColor.cgColor
         // 握把用动态颜色自绘，外观变化后需要重绘（弹窗不重建，只有这里能触发）
         dragHandle.needsDisplay = true
@@ -139,16 +163,23 @@ final class ResultPopover: NSObject {
         self.result = result
         self.retry = retry
         self.toggleFavorite = toggleFavorite
-        copyButton.title = "复制释义"
+        styleAction(copyButton, symbol: "doc.on.doc", title: "复制释义")
         copyButton.isHidden = result == nil
         speakButton.isHidden = result == nil
         pinButton.isHidden = result == nil
         retryButton.isHidden = retry == nil
         favoriteButton.isHidden = toggleFavorite == nil
-        favoriteButton.title = "收藏"
+        styleAction(favoriteButton, symbol: "star", title: "收藏")
+        // 词条标题行：有结果才显示（查询中/失败提示没有可展示的词条）
+        if let result {
+            headerLabel.attributedStringValue = PopoverHeader.attributed(term: result.term, source: result.source)
+            headerLabel.isHidden = false
+        } else {
+            headerLabel.isHidden = true
+        }
         speech.stopSpeaking(at: .immediate)
         autoClose.setPinned(false)
-        pinButton.title = "钉住"
+        styleAction(pinButton, symbol: "pin", title: "钉住")
         lastAnchor = mouse
         // 注意：这里刻意不重置 pinnedTopLeft —— 同一次查询的流式收尾/失败提示也走 show，
         // 若在此清零，用户拖动过的弹窗会在结果落地那一刻被拽回选区。新查询由调用方
@@ -199,13 +230,22 @@ final class ResultPopover: NSObject {
         toolbar.frame = NSRect(x: pad, y: pad, width: textWidth, height: toolbarHeight)
         let scrollY = pad + toolbarHeight + toolbarSpacing
         scrollView.frame = NSRect(x: pad, y: scrollY, width: textWidth, height: visibleHeight)
+        // 分隔线落在动作条与正文的间隙里，不额外占高度
+        separator.frame = NSRect(x: pad, y: pad + toolbarHeight + 3, width: textWidth, height: 1)
 
-        // 顶部握把：位于正文之上，拖动即移动窗口（内容区不抢鼠标，文本仍可选中）
-        let handleY = scrollY + visibleHeight + Self.handleSpacing
+        // 词条标题行：位于正文之上、握把之下；隐藏时不占高度（布局与旧版一致）
+        let headerHeight = headerLabel.isHidden ? 0 : Self.headerHeight
+        let headerSpacing = headerLabel.isHidden ? 0 : Self.headerSpacing
+        let headerY = scrollY + visibleHeight + headerSpacing
+        headerLabel.frame = NSRect(x: pad, y: headerY, width: textWidth, height: headerHeight)
+
+        // 顶部握把：位于标题行之上，拖动即移动窗口（内容区不抢鼠标，文本仍可选中）
+        let handleY = headerY + headerHeight + Self.handleSpacing
         dragHandle.frame = NSRect(x: pad, y: handleY, width: textWidth, height: Self.handleHeight)
 
         let width = textWidth + pad * 2
-        let height = visibleHeight + pad * 2 + toolbarHeight + toolbarSpacing + Self.handleHeight + Self.handleSpacing
+        let height = visibleHeight + pad * 2 + toolbarHeight + toolbarSpacing
+            + headerHeight + headerSpacing + Self.handleHeight + Self.handleSpacing
 
         // 定位：未拖动时贴选区锚点；拖动过之后沿用用户给的左上角，只向下生长。
         // 拖动过以后按「窗口实际所在屏」clamp（多显示器下不会被打回锚点所在的屏）。
@@ -298,17 +338,39 @@ final class ResultPopover: NSObject {
             button.target = self
             button.action = action
             button.controlSize = .small
-            button.bezelStyle = .rounded
+            // 安静动作条：无边框 + 符号图标 + 次要色文字，按下才有高亮，视觉重量让给正文
+            button.isBordered = false
             button.setContentHuggingPriority(.defaultHigh, for: .horizontal)
             toolbar.addArrangedSubview(button)
         }
+        styleAction(copyButton, symbol: "doc.on.doc", title: "复制释义")
+        styleAction(speakButton, symbol: "speaker.wave.2", title: "发音")
+        styleAction(pinButton, symbol: "pin", title: "钉住")
+        styleAction(favoriteButton, symbol: "star", title: "收藏")
+        styleAction(retryButton, symbol: "arrow.clockwise", title: "重试")
+        styleAction(closeButton, symbol: "xmark", title: "")
+        closeButton.toolTip = "关闭"
+    }
+
+    /// 动作按钮统一样式：符号 + 文字（title 为空则纯图标）；active 用强调色标记钉住/收藏态
+    private func styleAction(_ button: NSButton, symbol: String, title: String, active: Bool = false) {
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title.isEmpty ? nil : title)
+        button.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+        let color: NSColor = active ? .controlAccentColor : .secondaryLabelColor
+        button.contentTintColor = color
+        button.attributedTitle = NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: 12),
+            .foregroundColor: color,
+        ])
     }
 
     @objc private func copyResult() {
         guard let result else { return }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        if pasteboard.setString(result.content, forType: .string) { copyButton.title = "已复制" }
+        if pasteboard.setString(result.content, forType: .string) {
+            styleAction(copyButton, symbol: "checkmark", title: "已复制")
+        }
     }
 
     @objc private func speakTerm() {
@@ -323,7 +385,8 @@ final class ResultPopover: NSObject {
 
     @objc private func togglePin() {
         autoClose.setPinned(!autoClose.isPinned)
-        pinButton.title = autoClose.isPinned ? "取消钉住" : "钉住"
+        let pinned = autoClose.isPinned
+        styleAction(pinButton, symbol: pinned ? "pin.fill" : "pin", title: pinned ? "取消钉住" : "钉住", active: pinned)
     }
 
     @objc private func retryQuery() { retry?() }
@@ -334,7 +397,10 @@ final class ResultPopover: NSObject {
             favoriteButton.isHidden = true
             return
         }
-        favoriteButton.title = favorite ? "取消收藏" : "收藏"
+        styleAction(
+            favoriteButton, symbol: favorite ? "star.fill" : "star",
+            title: favorite ? "取消收藏" : "收藏", active: favorite
+        )
     }
 
     /// Esc 关闭。两条路径缺一不可：
@@ -474,6 +540,23 @@ private final class PopoverDragHandle: NSView {
             NSBezierPath(roundedRect: rect, xRadius: barHeight / 2, yRadius: barHeight / 2).fill()
             y += barHeight + gap
         }
+    }
+}
+
+/// 词条标题行文案（纯函数，单测覆盖）：词条半粗体 + 来源徽标小字次要色，
+/// 让弹窗一眼能看出「查的是哪个词、结果来自哪里」。
+enum PopoverHeader {
+    static func attributed(term: String, source: Interpretation.Source) -> NSAttributedString {
+        let text = NSMutableAttributedString(string: term, attributes: [
+            .font: NSFont.systemFont(ofSize: 15, weight: .semibold),
+            .foregroundColor: NSColor.labelColor,
+        ])
+        let badge = source == .llm ? "LLM" : "系统词典"
+        text.append(NSAttributedString(string: "  ·  \(badge)", attributes: [
+            .font: NSFont.systemFont(ofSize: 11),
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ]))
+        return text
     }
 }
 

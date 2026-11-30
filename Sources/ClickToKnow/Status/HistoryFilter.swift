@@ -46,6 +46,9 @@ struct HistoryFilter: Equatable {
             guard source.includes(entry) else { return false }
             guard !keywords.isEmpty else { return true }
             let term = entry.term.lowercased()
+            // 词条已命中全部关键词时直接通过：释义正文动辄整段 Markdown，
+            // 小写化开销远大于词条，能免则免（语义与逐项 OR 完全一致）
+            if keywords.allSatisfy({ term.contains($0) }) { return true }
             let content = entry.content.lowercased()
             return keywords.allSatisfy { term.contains($0) || content.contains($0) }
         }

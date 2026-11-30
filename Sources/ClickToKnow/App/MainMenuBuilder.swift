@@ -26,6 +26,15 @@ enum MainMenuBuilder {
             keyEquivalent: ""
         )
         menu.addItem(.separator())
+        // ⌘Y 打开历史记录：target 保持 nil，沿响应链交给 AppDelegate.openHistory 转发。
+        // 菜单栏（NSStatusItem）菜单的 keyEquivalent 只作展示、不参与分发，
+        // 应用激活期间的实际快捷键由这里的主菜单条目承接。
+        menu.addItem(
+            withTitle: "历史记录…",
+            action: NSSelectorFromString("openHistory:"),
+            keyEquivalent: "y"
+        )
+        menu.addItem(.separator())
         menu.addItem(
             withTitle: "隐藏 \(appName)",
             action: #selector(NSApplication.hide(_:)),

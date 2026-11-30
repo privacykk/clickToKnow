@@ -1,0 +1,104 @@
+# AGENTS.md — ClickToKnow 智能体开发指南
+
+面向在本仓库工作的 AI 编码智能体与新加入的开发者。改动代码前先读本文的「核心不变量」与「已知陷阱」，多数回归事故都出在那几节。
+
+## 项目概览
+
+ClickToKnow 是 macOS 菜单栏划词释义应用：全局快捷键取词（AX 直读为主、模拟 ⌘C 兜底）→ 悬浮窗就地展示释义（系统词典兜底 / 四种 LLM 协议）→ 本地 SQLite 历史（生词本）。
+
+- 纯 SwiftPM 可执行目标，**无第三方依赖**：网络全部 URLSession 手写对接，哈希用 CryptoKit，历史库用系统 SQLite。
+- 最低支持 macOS 13；CI 跑在 macOS 15，最低版本需单独实机验证。
+- 界面语言与代码注释一律**中文**。
+
+## 环境与常用命令
+
+```bash
+swift build          # 构建（必须完整 Xcode 工具链，见下）
+swift test           # 全量单测（当前 279 项，含 1 项默认跳过的性能基准）
+./Scripts/package.sh # 本机打包统一入口，产出 dist/ClickToKnow.app + dmg/zip
+```
+
+- **工具链**：SwiftUI 的 `@State` 等已是编译器宏，实现库 `libSwiftUIMacros.dylib` 只随完整 Xcode 分发。`xcode-select` 指向 CommandLineTools 时会报 `external macro implementation type 'SwiftUIMacros.StateMacro' could not be found`。本机已用 `export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`（写入 ~/.zshrc）解决；非交互 shell 不加载 .zshrc，必要时显式带上该环境变量。不要执行 `sudo xcode-select -s`。
+- **性能基准**（默认跳过，发布前单独跑）：
+  `CLICKTOKNOW_RUN_HISTORY_BENCHMARK=1 swift test -c release --filter HistoryPerformanceTests`
+- **打包**：禁止手写 swift build + codesign 组合，统一走 `Scripts/package.sh`。本机快速验证用 `ARCHS=arm64` 单架构；脚本自动探测本机自签名证书，找不到才回退 ad-hoc。**修改源码后必须重新打包并覆盖安装，正在运行的 App 才会生效**；`swift test` 通过不代表用户手上的 App 已更新。
+- 构建失败归因：先 `git stash` 在干净基线复现同一命令，确认是否改动引入，再逐文件排查；不要直接在报错信息上推断归因。
+
+## 目录结构与模块职责
+
+```
+Sources/ClickToKnow/
+├── App/            AppDelegate（查询编排）/ 菜单栏 / 设置窗口壳 / 系统设置直达
+├── Selection/      全局快捷键（Carbon）+ AX 直读 + ⌘C 抓词事务 + 剪贴板保护
+├── Interpretation/ 提示词合成 + 四种 API 协议 Provider + 查询快照/缓存/指纹 + 连接测试
+├── Config/         AppConfig（UserDefaults 多配置）/ 钥匙串密钥存储 / 供应商预设 / 日志
+├── Status/         AppStatusModel 状态聚合 + 辅助功能授权三态 + 历史存储（SQLite）
+└── UI/             悬浮窗 ResultPopover / Markdown 渲染 / 设置中心 / 历史窗口
+Tests/ClickToKnowTests/   全部单测（网络 mock、密钥替身、独立 defaults suite）
+Scripts/                  打包 / 建签名证书 / 卸载
+docs/                     本地优化清单与方案（已 gitignore，不入库）
+.spec-workflow/specs/     需求规格与任务清单
+```
+
+## 核心不变量（改代码前必读）
+
+### 查询链路
+- `AppDelegate.handleSelectedText` 入口取一次 `ProviderFactory.snapshot()`，**缓存键、Provider、历史归属全部取自同一份快照**；查询往返期间不得再读 `AppConfig.shared` 的可变值。
+- 查询顺序：内存缓存 → 匹配的本地历史（按指纹）→ 实际请求。「重新查询」绕过前两层。
+- 所有增量/成功/失败结果落地前必须过 `QuerySession.isCurrent(_:)` 代际校验；关闭弹窗 / 新查询 / 暂停都会让旧会话失效。
+- 加载态不排自动关闭（时间上限交给网络层：单请求 20s / 资源 45s），结果落地后才开始阅读倒计时。
+
+### 提示词与指纹
+- 系统提示词合成单点收敛在 `ExplanationStyle.systemPrompt(outputLanguage:customPrompt:)`，四种协议统一经 `LLMEndpointConfig.systemPrompt` 取用。自定义提示词是**附加要求**，不替换模板。
+- 缓存键必须覆盖所有改变释义内容的输入：来源（词典/LLM）、词条（保留大小写）、上下文摘要、端点、模型、协议、配置 id、模板、输出语言、自定义提示词摘要。
+- **提示词语义或指纹维度变化时，必须递增 `InterpretationCache.promptVersion` 与 `QueryFingerprint.version`**；历史指纹由缓存键派生，两处不得漂移。自定义提示词只以 SHA-256 摘要进指纹，原文不落日志与历史库。
+
+### 配置与状态
+- `AppConfig` 任何写配置的入口（setter / 密钥读写 / profile 增删）都必须发 `llmConfigChangedNotification`：AppDelegate 据此清内存缓存，AppStatusModel 据此刷新。漏发 = 跨页状态过期 + 旧缓存串味。
+- LLM 可用性判定唯一口径是 `AppConfig.LLMStatus` 三态（notConfigured / missingKey / ready），任何页面不得自行用布尔值重新推断。
+- 密钥读取优先级：环境变量 → 本次运行 → 按 profile 的钥匙串条目 → 已归属的遗留明文。密钥按 profile 隔离写入（`setAPIKey(_:for:)`）。
+
+### 隐私
+- AX 直读与剪贴板兜底两条路径都在**交付前**复核隐私条件（目标应用切换 / 安全输入 / 黑名单）；剪贴板兜底不得误用或覆盖用户手动复制。
+- 内置密码管理类应用黑名单永不抓取；错误响应体经脱敏（打码凭证、去标签、限长）后才可进 UI/日志。
+
+## 编码规范
+
+- 注释用中文：属性/类型用 `///` 文档注释，实现细节用 `//` 行内说明；解释「为什么」而非复述代码。
+- **持久化 rawValue 是契约**：`APIProtocol` / `ExplanationStyle` / `OutputLanguage` 等枚举的 rawValue 直接进 UserDefaults / SQLite，已发布值不得修改（`openAICompatible` 是保留的历史键名）。
+- SwiftUI 约束：设置窗口固定 contentSize（当前高 600）不可调大小，加行要评估高度；`NSViewRepresentable` 进 Form 必须 `.frame(maxWidth: .infinity)` 否则塌陷为 0 宽。
+- 设置中心交互分工：LLM 页只做「结论卡 + 列表」，字段编辑与连接测试一律进弹窗（`LLMProfileEditorSheet` / `CustomPromptEditorSheet`）；快捷键页先录制后「应用」两步式。弹窗提示分校验错误（红）与中性信息（secondary）两级。
+- 新增 LLM 协议：实现 `InterpretationProvider`（可选 `StreamingInterpretationProvider` / `LLMPinging`），在 `ProviderFactory` 注册；请求统一走 `LLMProviderSupport.makeSession()`。
+
+## 测试规范
+
+- 回归门槛：`swift build` + `swift test` 全绿；**不启动 GUI / NSApplication**（会抢焦点、触发权限弹窗），视觉验收留给用户实机。
+- 配置类用例用独立 `UserDefaults(suiteName:)` + `TestHelpers.InMemorySecretStore`，tearDown 清理 suite 与 plist，不污染真实配置、不触碰真实钥匙串。
+- 网络用例全部经 `MockURLProtocol`（`TestHelpers.bodyData(of:)` 取请求体），不发真实请求；请求体级断言是验证提示词/鉴权头的主要手段。
+- 不触碰真实剪贴板与辅助功能授权；取词事务用可注入替身覆盖。
+- 性能基准放在 `HistoryPerformanceTests`，默认 `XCTSkip`，环境变量开启。
+
+## Git 与发布规范
+
+- 提交信息：Conventional Commits + **中文描述**。单模块带 scope（`feat(app): …` / `fix(ci): …`）；docs / test / build 等横切类不带 scope；跨模块可拆原子提交或不带 scope 的 `feat:` 正文分段。
+- **git 配置只改项目 local（`git config --local`），绝不修改全局 ~/.gitconfig**（user.name / user.email 等）。仓库为单一作者身份，唯一远端 origin；操作身份后验证 local 与 global 实际生效值。
+- 分支随任务新建（如 `feature/<主题>-<日期>`），以 `git status` 当前分支为准；**推送需用户显式要求**，提交前跑 `swift test` 门禁。
+- 发布靠推版本号 tag 触发 `.github/workflows/release.yml`（校验 tag 名 → package.sh → 创建 Release）。CI 为 ad-hoc 签名未公证；不要删除重建同名 tag（关联 Release 会变草稿）。
+- 本机自签名证书是为保住 TCC 辅助功能授权；签名相关改动先读 `Scripts/make_signing_cert.sh` 与清单里的签名决策。
+
+## 已知陷阱（历史事故，勿复现）
+
+1. **鉴权头含换行被 CFNetwork 静默剥离 → 401**：所有构造 Authorization / x-api-key / x-goog-api-key 头的路径必须经 `LLMProviderSupport.sanitizedAPIKey`（剥除**全部**空白，不是 trim 首尾）。绕过 `LLMEndpointConfig` 的直连请求（如 ModelCatalogFetcher）要自行清洗。回归用例同时断言「脏值变干净」与「合法值不被改动」。
+2. **计算属性当缓存用**：SwiftUI body 里多处读同一计算属性 = 每次渲染多遍全量扫描。大列表派生结果用一次性计算 + 状态持有（参考 `HistoryListing`）。
+3. **批量注释/编辑错位**：SearchReplace 多处编辑先确认锚点唯一，编辑后重读区间，防止注释插到声明之后或函数名与函数体错位。
+4. **管道末端恒成功误判**：`cmd | grep | head && echo FAIL` 无法判定被测命令成败，先捕获输出到变量再判空。
+5. **覆盖安装后辅助功能失效**：先 `tccutil reset Accessibility <bundleID>` 再触发授权提示；App 内有授权三态识别与一键修复兜底，勿改回两态。
+6. **SwiftPM 产物目录漂移**：`.build/release` 是指向最近一次构建架构目录的符号链接，逐架构构建再 lipo 时不得写死该路径；用 `swift build -c release --arch <arch> --show-bin-path` 取真实产物目录，切片复制到独立目录再合并。
+7. **`List(.sidebar)` 的 `Section` 折叠态不可控**：原生组标题被渲染成灰底整高行、折叠后整组隐藏且无法指定默认展开（历史窗口实机事故）。要「可折叠分组」用平铺行 + 自管 `collapsedDays: Set<Date>`：不透明色带底遮掉原生行高亮、`onTapGesture` 切换折叠、`onHover` 里 `NSCursor.pointingHand.set()` 给小手（`disabled(true)` 会连手势一起禁掉，不可用；`selectionDisabled` 需 macOS 14）。**选中也不要走 `List(selection:)`**：无 tag 的标题行会以隐式索引参与原生选中映射，与有 tag 的条目行混排时点击位置与实际选中 id 错位（左侧高亮与右侧详情脱节，二次实机事故）；改行内 `onTapGesture` 手动写 selection + 自绘选中底，方向键导航用 `onMoveCommand` + `HistoryListing.expandedEntries(collapsedDays:)`。
+8. **纯 AppKit 壳窗口不桥接 SwiftUI `.toolbar`**：`NSWindow` + `NSHostingController` 不像 WindowGroup 会自动建工具栏，窗口没有 `NSToolbar` 时 `.toolbar` 内容（含 NavigationSplitView 原生侧栏开关）整体不渲染——侧栏折叠后无任何开关可再展开（历史窗口实机事故）。壳里必须显式 `window.toolbar = NSToolbar(...)`；侧栏显隐自管 `columnVisibility` 绑定 + 工具栏显式开关按钮，macOS 14+ 用 `.toolbar(removing: .sidebarToggle)` 去原生开关防双份。
+
+## 文档维护
+
+- `docs/optimization-backlog.md`（本地，不入库）：区分「已实现并有单测」「待 GUI 实机验收」「仍待处理」，**不得把未做实机验证的项写成已完成**；每轮改动后更新测试计数与条目。
+- `README.md`：面向用户的功能描述，功能变更时同步。
+- `.spec-workflow/specs/`：需求编号（R1…/NFR）与任务清单，大改动先对照规格。

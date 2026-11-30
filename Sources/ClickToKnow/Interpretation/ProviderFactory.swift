@@ -16,6 +16,8 @@ enum ProviderFactory {
             localDictionaryOnly: localOnly,
             sendsContext: config.sendsQueryContext,
             explanationStyle: config.explanationStyle,
+            outputLanguage: config.outputLanguage,
+            customPrompt: config.customPrompt,
             streamsResults: config.streamsLLMResults
         )
     }
@@ -28,7 +30,9 @@ enum ProviderFactory {
                 baseURL: snapshot.baseURL,
                 apiKey: snapshot.apiKey,
                 model: snapshot.model,
-                explanationStyle: snapshot.explanationStyle
+                explanationStyle: snapshot.explanationStyle,
+                outputLanguage: snapshot.outputLanguage,
+                customPrompt: snapshot.customPrompt
             ),
             apiProtocol: snapshot.apiProtocol
         )

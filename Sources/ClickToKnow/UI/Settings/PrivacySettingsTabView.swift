@@ -33,6 +33,7 @@ struct PrivacySettingsTabView: View {
         case removeBackups
         case reclaimSpace
         case lowerRetention(Int)
+        case removeBlockedApp(String)
 
         var id: String {
             switch self {
@@ -41,6 +42,7 @@ struct PrivacySettingsTabView: View {
             case .removeBackups: return "removeBackups"
             case .reclaimSpace: return "reclaimSpace"
             case .lowerRetention(let limit): return "lower-\(limit)"
+            case .removeBlockedApp(let id): return "removeBlocked-\(id)"
             }
         }
     }
@@ -135,17 +137,22 @@ struct PrivacySettingsTabView: View {
 
             HStack(spacing: 12) {
                 Button("清空历史记录…", role: .destructive) { pending = .clearAll }
+                    .destructiveActionStyle()
                     .disabled((stats?.recordCount ?? 0) == 0)
                 Button("仅清理非收藏…") { pending = .clearNonFavorites }
+                    .neutralActionStyle()
                     .disabled((stats?.recordCount ?? 0) == 0)
             }
             HStack(spacing: 12) {
                 Button("在 Finder 中显示") {
                     NSWorkspace.shared.activateFileViewerSelecting([HistoryStore.shared.files.directory])
                 }
+                .neutralActionStyle()
                 Button("回收磁盘空间…") { pending = .reclaimSpace }
+                    .neutralActionStyle()
                 if (stats?.backupBytes ?? 0) > 0 {
                     Button("清理备份…", role: .destructive) { pending = .removeBackups }
+                        .destructiveActionStyle()
                 }
             }
             Text("清空记录后数据库文件不一定变小（空闲页会留给后续记录复用）。需要释放磁盘时用「回收磁盘空间」。")
@@ -198,6 +205,7 @@ struct PrivacySettingsTabView: View {
         case .removeBackups: return "删除历史备份？"
         case .reclaimSpace: return "回收磁盘空间？"
         case .lowerRetention(let limit): return "把保留条数降到 \(limit) 条？"
+        case .removeBlockedApp(let id): return "移除禁止取词规则「\(AppBundleInfo.label(forBundleID: id).title)」？"
         case .none: return ""
         }
     }
@@ -209,6 +217,7 @@ struct PrivacySettingsTabView: View {
         case .removeBackups: return "删除备份"
         case .reclaimSpace: return "回收磁盘空间"
         case .lowerRetention: return "立即清理并应用"
+        case .removeBlockedApp: return "移除规则"
         }
     }
 
@@ -230,6 +239,8 @@ struct PrivacySettingsTabView: View {
             let deleatable = HistoryStore.shared.trimPreview(for: limit)
             return "将立即删除最旧的 \(deleatable) 条未收藏记录；收藏不会被自动删除，"
                 + "若收藏本身超过 \(limit) 条，记录总数会高于上限。"
+        case .removeBlockedApp:
+            return "移除后该应用将重新允许划词取词；如需恢复，可再次把它加入列表。"
         }
     }
 
@@ -263,6 +274,10 @@ struct PrivacySettingsTabView: View {
             }
         case .lowerRetention(let limit):
             applyRetention(limit)
+        case .removeBlockedApp(let id):
+            config.customBlacklistedBundleIDs.removeAll { $0 == id }
+            blockedApps = config.customBlacklistedBundleIDs
+            blacklistNotice = "已移除规则，该应用重新允许取词"
         }
     }
 
@@ -274,18 +289,19 @@ struct PrivacySettingsTabView: View {
                 TextField("应用 Bundle ID", text: $bundleID, prompt: Text("com.example.app"))
                     .onSubmit(addBundle)
                 Button("添加", action: addBundle)
+                    .neutralActionStyle()
                     .disabled(!canAddBundle)
             }
             Button("选择应用程序…", action: chooseApplications)
+                .neutralActionStyle()
                 .help("从「应用程序」目录或其他位置选择要禁止取词的应用，按 Bundle ID 添加")
             ForEach(blockedApps, id: \.self) { id in
                 let label = AppBundleInfo.label(forBundleID: id)
                 LabeledContent {
-                    Button("移除") {
-                        config.customBlacklistedBundleIDs.removeAll { $0 == id }
-                        blockedApps = config.customBlacklistedBundleIDs
-                    }
-                    .accessibilityLabel("移除 \(label.title)")
+                    Button("移除") { pending = .removeBlockedApp(id) }
+                        .destructiveActionStyle()
+                        .controlSize(.small)
+                        .accessibilityLabel("移除 \(label.title)")
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(label.title)

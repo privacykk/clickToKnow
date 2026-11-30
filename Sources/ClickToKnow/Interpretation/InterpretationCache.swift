@@ -11,7 +11,8 @@ final class InterpretationCache {
     /// - `source`：同一端点缺密钥时走系统词典、补上密钥后走 LLM，两者内容完全不同；
     /// - `term`：保留大小写（`US` 与 `us` 语义不同，不能合并成一条）；
     /// - `contextDigest`：领域判断依赖上下文，「helm」在 Kubernetes 段落与航海段落释义不同；
-    /// - `promptFingerprint`：提示词版本 + 协议 + 归属配置，提示词改版或换配置后旧条目必须失效。
+    /// - `promptFingerprint`：提示词版本 + 协议 + 归属配置 + 模板 + 输出语言 + 自定义提示词摘要，
+    ///   任一项变化（含提示词改版）后旧条目必须失效。
     struct Key: Hashable, CustomStringConvertible {
         let source: Interpretation.Source
         let baseURL: String
@@ -26,8 +27,9 @@ final class InterpretationCache {
         }
     }
 
-    /// 提示词版本号：`LLMProviderSupport.systemPrompt` 语义变化时递增，令旧缓存整体失效
-    static let promptVersion = "1"
+    /// 提示词版本号：系统提示词语义或指纹维度变化时递增，令旧缓存整体失效
+    /// （v2：纳入输出语言与自定义提示词；v3：技术模板合并含义/一句话解释、条件拼音）
+    static let promptVersion = "3"
 
     private let capacity: Int
     private var store: [Key: Interpretation] = [:]
@@ -50,7 +52,9 @@ final class InterpretationCache {
         model: String,
         apiProtocol: APIProtocol,
         profileID: UUID?,
-        explanationStyle: ExplanationStyle = .technical
+        explanationStyle: ExplanationStyle = .technical,
+        outputLanguage: OutputLanguage = .auto,
+        customPrompt: String = ""
     ) -> Key {
         Key(
             source: source,
@@ -58,8 +62,17 @@ final class InterpretationCache {
             model: model.trimmingCharacters(in: .whitespacesAndNewlines),
             term: normalizedTerm(term),
             contextDigest: contextDigest(context),
-            promptFingerprint: "\(promptVersion)|\(apiProtocol.rawValue)|\(profileID?.uuidString ?? "none")|\(explanationStyle.rawValue)"
+            promptFingerprint: "\(promptVersion)|\(apiProtocol.rawValue)|\(profileID?.uuidString ?? "none")|\(explanationStyle.rawValue)|\(outputLanguage.rawValue)|\(customPromptDigest(customPrompt))"
         )
+    }
+
+    /// 自定义提示词摘要：只取 SHA-256 前 16 位十六进制进指纹，
+    /// 原文不进缓存键描述（日志可见）也不进历史库；空白视为未设置
+    static func customPromptDigest(_ customPrompt: String) -> String {
+        let trimmed = customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "none" }
+        let digest = SHA256.hash(data: Data(trimmed.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
     /// 词条规范化：只压空白，不转小写。大小写有意义的词条（US / us、HTTP / http）必须分开缓存。

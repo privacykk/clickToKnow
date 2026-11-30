@@ -31,6 +31,7 @@ BUNDLE_ID="${BUNDLE_ID:-com.clicktoknow.app}"
 KEYCHAIN_SERVICE="${KEYCHAIN_SERVICE:-ClickToKnow}"
 PREFS_KEY="apiProfiles"                                      # AppConfig.Key.apiProfiles
 LEGACY_KEYCHAIN_ACCOUNT="apiKey"                             # AppConfig.legacyKeychainAccount
+BUNDLE_KEYCHAIN_ACCOUNT="secret-bundle"                      # KeychainSecretStore.bundleAccount（全部密钥的聚合条目）
 ENV_DIR="$HOME/.clicktoknow"                                 # EnvLoader 读取的 .env 目录
 SUPPORT_DIR="$HOME/Library/Application Support/ClickToKnow"  # HistoryStore 的数据目录
 HISTORY_DB="$SUPPORT_DIR/history.sqlite3"                    # 历史数据库（SQLite）
@@ -246,6 +247,8 @@ else
     fi
     note "再清理单配置时代的遗留账号：${LEGACY_KEYCHAIN_ACCOUNT}"
     delete_keychain_account "$LEGACY_KEYCHAIN_ACCOUNT" || KEYCHAIN_FAILED=$((KEYCHAIN_FAILED + 1))
+    note "再清理全部密钥的聚合条目：${BUNDLE_KEYCHAIN_ACCOUNT}"
+    delete_keychain_account "$BUNDLE_KEYCHAIN_ACCOUNT" || KEYCHAIN_FAILED=$((KEYCHAIN_FAILED + 1))
     if [ "$DRY_RUN" = "1" ]; then
         note "（dry-run：跳过 service 剩余条目复验，不访问钥匙串）"
     else
@@ -375,7 +378,7 @@ DEL_VERB="删除"
 if [ "$DRY_RUN" = "1" ]; then DEL_VERB="将删除"; fi
 echo "   ${DEL_VERB}：应用本体 ${APP:-（未找到）}"
 echo "   ${DEL_VERB}：UserDefaults domain ${PREFS_SUITE} / ${BUNDLE_ID}"
-echo "   ${DEL_VERB}：钥匙串 service ${KEYCHAIN_SERVICE} 下按配置账号与遗留账号 ${LEGACY_KEYCHAIN_ACCOUNT} 的条目"
+echo "   ${DEL_VERB}：钥匙串 service ${KEYCHAIN_SERVICE} 下按配置账号、遗留账号 ${LEGACY_KEYCHAIN_ACCOUNT} 与聚合条目 ${BUNDLE_KEYCHAIN_ACCOUNT}"
 if [ "$PURGE" = "1" ]; then
     echo "   ${DEL_VERB}：${SUPPORT_DIR}（历史数据库 history.sqlite3 及备份）与 ${ENV_DIR}"
 else

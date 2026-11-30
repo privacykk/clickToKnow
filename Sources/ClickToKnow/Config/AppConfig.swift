@@ -52,6 +52,8 @@ final class AppConfig {
         static let sendsQueryContext = "sendsQueryContext"
         static let recordsQueryHistory = "recordsQueryHistory"
         static let explanationStyle = "explanationStyle"
+        static let outputLanguage = "outputLanguage"
+        static let customPrompt = "customPrompt"
         static let streamsLLMResults = "streamsLLMResults"
         static let historyRetentionLimit = "historyRetentionLimit"
         static let reusesQueryHistory = "reusesQueryHistory"
@@ -418,6 +420,17 @@ final class AppConfig {
         return setAPIKey(key, for: profile)
     }
 
+    /// 一键授权全部配置的密钥：钥匙串聚合存储后系统只需授权一条条目，
+    /// 首个配置触发系统弹窗，其余配置直接命中已转正的缓存，不再挨个弹窗。
+    /// 返回是否所有配置都已脱离「需要授权」态（从未存过密钥的配置不算失败）。
+    @discardableResult
+    func authorizeAllAPIKeys() -> Bool {
+        for profile in apiProfiles {
+            authorizeAPIKey(for: profile)
+        }
+        return !apiProfiles.contains { storedKeySource(for: $0) == .keychainNeedsAuthorization }
+    }
+
     /// 启动时迁移旧端点并确定密钥归属。钥匙串写入延后至用户操作。
     func migrateLegacyConfigIfNeeded() {
         if apiProfiles.isEmpty {
@@ -450,6 +463,31 @@ final class AppConfig {
         set {
             guard newValue != explanationStyle else { return }
             defaults.set(newValue.rawValue, forKey: Key.explanationStyle)
+            notifyLLMConfigChanged()
+        }
+    }
+
+    /// 释义输出语言（默认跟随模板）；参与缓存键与历史指纹，变更后广播令旧缓存失效
+    var outputLanguage: OutputLanguage {
+        get { defaults.string(forKey: Key.outputLanguage).flatMap(OutputLanguage.init(rawValue:)) ?? .auto }
+        set {
+            guard newValue != outputLanguage else { return }
+            defaults.set(newValue.rawValue, forKey: Key.outputLanguage)
+            notifyLLMConfigChanged()
+        }
+    }
+
+    /// 自定义提示词上限（按字符）：附加要求而非完整提示词，过长会挤掉模板的格式约束
+    static let customPromptLimit = 500
+
+    /// 用户自定义提示词：附加在所选模板系统提示词之后的额外要求；空串 = 未启用。
+    /// 写入时去首尾空白并截断到上限；与模板/语言一样参与缓存键，变更后广播。
+    var customPrompt: String {
+        get { defaults.string(forKey: Key.customPrompt) ?? "" }
+        set {
+            let trimmed = String(newValue.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.customPromptLimit))
+            guard trimmed != customPrompt else { return }
+            defaults.set(trimmed, forKey: Key.customPrompt)
             notifyLLMConfigChanged()
         }
     }

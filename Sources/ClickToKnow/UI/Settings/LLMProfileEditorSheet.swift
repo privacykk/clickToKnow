@@ -57,6 +57,8 @@ struct LLMProfileEditorSheet: View {
     @State private var notice: String?
     /// notice 是否为错误（错误红色，普通提示次要色）
     @State private var noticeIsError = false
+    /// 清除密钥的二次确认（危险动作不直接执行）
+    @State private var confirmingClearKey = false
 
     init(
         existing: APIProfile?,
@@ -129,16 +131,23 @@ struct LLMProfileEditorSheet: View {
                             .fixedSize(horizontal: false, vertical: true)
                         if let existing, statusModel.keySource != .environment {
                             if needsKeyAuthorization {
-                                Button("授权访问密钥") { authorizeKey(for: existing) }
-                                    .controlSize(.small)
+                                keyAuthorizationCallout(existing)
                             } else if AppConfig.shared.canMigrateLegacyAPIKey(for: existing) {
                                 Button("迁移旧密钥到钥匙串") { authorizeKey(for: existing) }
-                                    .controlSize(.small)
+                                    .neutralActionStyle()
                             }
                         }
                         if (existingKeyMask != nil || needsKeyAuthorization) && statusModel.keySource != .environment {
-                            Button("清除已存密钥") { clearKey() }
+                            // 危险动作靠右单独一行，与授权按钮拉开距离，避免误点
+                            HStack {
+                                Spacer()
+                                Button(role: .destructive) { confirmingClearKey = true } label: {
+                                    Label("清除已存密钥", systemImage: "trash")
+                                }
+                                .destructiveActionStyle()
                                 .controlSize(.small)
+                                .help("删除该配置已保存的 API Key，需二次确认")
+                            }
                         }
                     }
                 }
@@ -157,6 +166,7 @@ struct LLMProfileEditorSheet: View {
                                     Text("拉取模型")
                                 }
                             }
+                            .neutralActionStyle()
                             .disabled(fetchingModels || baseURL.trimmingCharacters(in: .whitespaces).isEmpty)
                         }
                         if let fetchError {
@@ -205,6 +215,7 @@ struct LLMProfileEditorSheet: View {
                 Section {
                     HStack(spacing: 10) {
                         Button(testState == .testing ? "测试中…" : "测试连接") { runTest() }
+                            .neutralActionStyle()
                             .disabled(testState == .testing)
                         testResultView
                         Spacer()
@@ -220,6 +231,15 @@ struct LLMProfileEditorSheet: View {
             footer
         }
         .frame(width: 520, height: 600)
+        .confirmationDialog(
+            "清除该配置的已存密钥？",
+            isPresented: $confirmingClearKey
+        ) {
+            Button("清除密钥", role: .destructive) { clearKey() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("清除后需要重新输入 API Key 才能使用该配置，操作无法撤销。")
+        }
     }
 
     // MARK: - 头尾
@@ -250,8 +270,10 @@ struct LLMProfileEditorSheet: View {
                 HStack {
                     if existing != nil {
                         Button("仅本次运行使用") { commit(activate: false, sessionOnly: true) }
+                            .neutralActionStyle()
                     }
                     Button("仅本次运行使用并启用") { commit(activate: true, sessionOnly: true) }
+                        .neutralActionStyle()
                 }
             }
             if missingKeyWarning {
@@ -297,6 +319,31 @@ struct LLMProfileEditorSheet: View {
                 .foregroundStyle(.red)
                 .lineLimit(2)
         }
+    }
+
+    /// 需要授权时的内联警示块：橙色底 + 醒目大按钮，重装后不会被用户错过；
+    /// 文案讲清「弹窗里选什么」，一次授权对全部配置生效
+    private func keyAuthorizationCallout(_ profile: APIProfile) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("已保存的密钥需要授权后才能使用", systemImage: "lock.fill")
+                .font(.callout)
+                .foregroundStyle(.orange)
+            Text("macOS 会弹出钥匙串授权框，请选择「始终允许」——一次授权对全部 API 配置生效，不必挨个授权。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button {
+                authorizeKey(for: profile)
+            } label: {
+                Label("授权访问密钥", systemImage: "key.fill")
+            }
+            .repairActionStyle()
+            .help("系统弹出钥匙串授权框时选「始终允许」，对所有配置生效")
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.orange.opacity(0.35)))
     }
 
     /// 标题置顶、控件占满整行的字段块（与列表页视觉一致）
@@ -376,7 +423,7 @@ struct LLMProfileEditorSheet: View {
             return "端点主机已变更：已存密钥不会自动用于新地址，请重新输入密钥后测试/拉取"
         }
         if needsKeyAuthorization {
-            return "需要授权访问钥匙串。授权后可继续使用已保存的密钥。"
+            return "需要授权访问钥匙串。授权一次即可继续使用全部已保存的密钥。"
         }
         if let stored = existingKeyMask {
             switch existingKeySource {
@@ -452,7 +499,7 @@ struct LLMProfileEditorSheet: View {
     private func authorizeKey(for profile: APIProfile) {
         let authorized = AppConfig.shared.authorizeAPIKey(for: profile)
         statusModel.refresh()
-        notice = authorized ? "钥匙串密钥可用" : "钥匙串密钥暂不可用，请确认已授权或解锁钥匙串后重试。"
+        notice = authorized ? "钥匙串密钥可用（一次授权，全部配置通用）" : "钥匙串密钥暂不可用，请确认已授权或解锁钥匙串后重试。"
         noticeIsError = !authorized
     }
 

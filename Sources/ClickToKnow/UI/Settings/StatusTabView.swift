@@ -10,11 +10,19 @@ struct StatusTabView: View {
     @EnvironmentObject private var statusModel: AppStatusModel
     /// 根视图页签选择：总览里的「去配置 / 去修改」直接跳转对应页
     @Binding var selection: SettingsTab
+    /// 一键授权密钥的结果提示（失败才显示，成功由结论卡转绿体现）
+    @State private var authorizeNotice: String?
 
     var body: some View {
         Form {
             Section {
                 overviewRow
+                if let authorizeNotice {
+                    Text(authorizeNotice)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             Section("权限") {
@@ -26,8 +34,10 @@ struct StatusTabView: View {
                             // 会被判成「从未授权」，但实际症状是一样的（列表里条目已失效）
                             repairButton
                             Button("打开系统设置") { SystemSettingsOpener.openAccessibility() }
+                                .neutralActionStyle()
                         }
                         Button("刷新") { statusModel.refresh() }
+                            .neutralActionStyle()
                     }
                 }
                 Text(permissionFootnote)
@@ -43,6 +53,7 @@ struct StatusTabView: View {
                             .font(.system(size: 15, weight: .semibold, design: .rounded))
                         StatusBadge(level: hotKeyBadgeLevel, text: hotKeyBadgeText)
                         Button("修改") { selection = .hotKey }
+                            .neutralActionStyle()
                     }
                 }
             }
@@ -53,9 +64,15 @@ struct StatusTabView: View {
                         StatusBadge(level: llmBadgeLevel, text: llmBadgeText)
                         if statusModel.localDictionaryOnly {
                             Button("隐私设置") { selection = .privacy }
+                                .neutralActionStyle()
                         } else if statusModel.llmStatus != .ready {
-                            Button(statusModel.keySource == .keychainNeedsAuthorization ? "去授权" : "去配置") {
-                                selection = .llm
+                            if statusModel.keySource == .keychainNeedsAuthorization {
+                                // 就地一键授权，不必再跳页钻弹窗
+                                Button("授权密钥") { perform(.authorizeKeys) }
+                                    .repairActionStyle()
+                            } else {
+                                Button("去配置") { selection = .llm }
+                                    .neutralActionStyle()
                             }
                         }
                     }
@@ -108,6 +125,7 @@ struct StatusTabView: View {
                 }
                 LabeledContent("诊断") {
                     Button("导出诊断信息") { exportDiagnostics() }
+                        .neutralActionStyle()
                 }
             }
         }
@@ -135,18 +153,28 @@ struct StatusTabView: View {
             }
             Spacer(minLength: 8)
             if let action = summaryAction {
-                Button(action.title) { perform(action.action) }
+                switch action.action {
+                case .repairAccessibility, .authorizeKeys:
+                    // 修复 / 授权类：橙色实心，重装后最需要的动作一眼可见
+                    Button(action.title) { perform(action.action) }
+                        .repairActionStyle()
+                case .tab, .openAccessibility:
+                    Button(action.title) { perform(action.action) }
+                        .buttonStyle(.borderedProminent)
+                }
             }
         }
         .padding(.vertical, 4)
     }
 
-    /// 顶部结论对应的动作：页签跳转、直达系统设置，或就地修复失效授权
+    /// 顶部结论对应的动作：页签跳转、直达系统设置、就地修复失效授权或一键授权密钥
     private enum SummaryAction {
         case tab(SettingsTab)
         case openAccessibility
         /// 覆盖安装后签名变更导致的授权失效：重置 TCC 条目再重新授权
         case repairAccessibility
+        /// 钥匙串密钥需要授权：聚合存储下一次系统授权恢复全部配置
+        case authorizeKeys
     }
 
     /// 结论优先级：权限（完全不可用）> 大模型（缺配置/缺密钥）> 热键注册 > 暂停
@@ -167,7 +195,8 @@ struct StatusTabView: View {
         case .notConfigured:
             return ("去配置大模型", .tab(.llm))
         case .missingKey:
-            return (statusModel.keySource == .keychainNeedsAuthorization ? "去授权" : "去填写密钥", .tab(.llm))
+            return (statusModel.keySource == .keychainNeedsAuthorization ? "一键授权密钥" : "去填写密钥",
+                    statusModel.keySource == .keychainNeedsAuthorization ? .authorizeKeys : .tab(.llm))
         case .ready:
             if statusModel.hotKeyPaused {
                 return nil
@@ -231,7 +260,7 @@ struct StatusTabView: View {
                 : "已保存的配置缺少端点或模型，请补全后再保存。"
         case .missingKey:
             if statusModel.keySource == .keychainNeedsAuthorization {
-                return "当前使用系统词典。可在「大模型」页授权访问钥匙串中的密钥。"
+                return "当前使用系统词典。点「一键授权密钥」，在系统弹窗中选择「始终允许」，全部配置的密钥一次恢复。"
             }
             return "「\(statusModel.activeModel)」划词时仍会回落系统词典，填入密钥后立即生效。"
         case .ready:
@@ -253,19 +282,25 @@ struct StatusTabView: View {
             SystemSettingsOpener.openAccessibility()
         case .repairAccessibility:
             statusModel.repairAccessibilityPermission()
+        case .authorizeKeys:
+            let authorized = AppConfig.shared.authorizeAllAPIKeys()
+            authorizeNotice = authorized
+                ? nil
+                : "授权未完成：请在系统弹窗中选择「允许」或「始终允许」后重试。"
+            statusModel.refresh()
         }
     }
 
     // MARK: - 权限状态
 
-    /// 修复授权按钮：失效态用醒目样式强调（这是覆盖安装后最需要的动作）
+    /// 修复授权按钮：失效态用橙色实心强调（这是覆盖安装后最需要的动作）
     @ViewBuilder
     private var repairButton: some View {
         let button = Button("修复授权") { statusModel.repairAccessibilityPermission() }
         if statusModel.accessibilityState == .invalidated {
-            button.buttonStyle(.borderedProminent)
+            button.repairActionStyle()
         } else {
-            button.buttonStyle(.bordered)
+            button.neutralActionStyle()
         }
     }
 

@@ -57,7 +57,7 @@ final class AnthropicProvider: StreamingInterpretationProvider, LLMPinging {
 
     private func queryBody(_ text: String, context: String?, stream: Bool) -> [String: Any] {
         var body = pingBody(maxTokens: 512)
-        body["system"] = config.explanationStyle.prompt
+        body["system"] = config.systemPrompt
         body["messages"] = [["role": "user", "content": config.explanationStyle.userPrompt(term: text, context: context)]]
         body["temperature"] = 0.2
         if stream { body["stream"] = true }

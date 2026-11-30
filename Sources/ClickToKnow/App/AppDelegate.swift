@@ -68,6 +68,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
+    /// 主菜单「历史记录…」（⌘Y）入口：nil-target 动作沿响应链分发到这里，
+    /// 再转发给菜单栏控制器（窗口懒创建复用的逻辑收在那一处）
+    @objc func openHistory(_ sender: Any?) {
+        statusBarController?.openHistory(sender)
+    }
+
     /// 装配选词监听、弹窗关闭回调与菜单栏暂停开关
     private func setupSelectionMonitor() {
         selectionMonitor = SelectionMonitor(
@@ -248,7 +254,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model: snapshot.model,
             apiProtocol: snapshot.apiProtocol,
             profileID: snapshot.profileID,
-            explanationStyle: snapshot.explanationStyle
+            explanationStyle: snapshot.explanationStyle,
+            outputLanguage: snapshot.outputLanguage,
+            customPrompt: snapshot.customPrompt
         )
         let fingerprint = QueryFingerprint.make(from: cacheKey)
         let retry: () -> Void = { [weak self] in

@@ -55,7 +55,7 @@ final class GeminiProvider: StreamingInterpretationProvider, LLMPinging {
 
     private func queryBody(_ text: String, context: String?) -> [String: Any] {
         [
-            "systemInstruction": ["parts": [["text": config.explanationStyle.prompt]]],
+            "systemInstruction": ["parts": [["text": config.systemPrompt]]],
             "contents": [["role": "user",
                           "parts": [["text": config.explanationStyle.userPrompt(term: text, context: context)]]]],
             "generationConfig": ["temperature": 0.2, "maxOutputTokens": 512]

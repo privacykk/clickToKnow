@@ -1,5 +1,30 @@
 import Foundation
 
+/// 释义输出语言。`auto` 沿用各模板自身的语言规则（技术/通用为中文、翻译为双向互译）；
+/// 显式语言对翻译模板是「目标语言」，对其余模板是「释义正文语言」。
+/// rawValue 一旦发布不得修改（UserDefaults 持久化，且参与缓存键与历史指纹）。
+enum OutputLanguage: String, CaseIterable, Identifiable {
+    case auto, simplifiedChinese, english, japanese
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: return "跟随模板"
+        case .simplifiedChinese: return "简体中文"
+        case .english: return "English"
+        case .japanese: return "日本語"
+        }
+    }
+
+    /// 追加到非翻译模板系统提示词末尾的语言约束；auto 不追加。
+    /// 翻译模板不走这里（目标语言直接写进翻译指令，见 `ExplanationStyle.systemPrompt`）。
+    var instruction: String? {
+        guard self != .auto else { return nil }
+        return "无论词条与上下文为何种语言，释义正文一律使用\(title)输出；专有名词、代码与术语原文可保留。"
+    }
+}
+
 enum ExplanationStyle: String, CaseIterable, Identifiable {
     case technical, general, translation
 
@@ -35,5 +60,27 @@ enum ExplanationStyle: String, CaseIterable, Identifiable {
             }
             return prompt
         }
+    }
+
+    /// 实际发送的系统提示词 = 模板 + 输出语言约束 + 用户自定义要求。
+    /// 各协议 Provider 统一经 `LLMEndpointConfig.systemPrompt` 取用，保证行为一致。
+    /// - 翻译模板 + 显式语言：目标语言直接替换模板里的双向互译规则；
+    /// - 其余模板 + 显式语言：在模板末尾追加正文语言约束；
+    /// - 自定义提示词是**附加要求**而非替换模板，保住输出格式契约（Markdown、篇幅）。
+    func systemPrompt(outputLanguage: OutputLanguage = .auto, customPrompt: String = "") -> String {
+        var prompt: String
+        if self == .translation, outputLanguage != .auto {
+            prompt = "仅翻译选中的文字。将选中文本翻译为\(outputLanguage.title)。根据上下文判断语义，保留专有名词、代码和原有结构。只输出翻译结果。"
+        } else {
+            prompt = self.prompt
+            if let instruction = outputLanguage.instruction {
+                prompt += "\n" + instruction
+            }
+        }
+        let custom = customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty {
+            prompt += "\n\n用户的额外要求（在不违反上述输出格式的前提下尽量满足）：\n\(custom)"
+        }
+        return prompt
     }
 }

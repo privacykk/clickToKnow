@@ -57,7 +57,7 @@ final class OpenAIResponsesProvider: StreamingInterpretationProvider, LLMPinging
     private func queryBody(_ text: String, context: String?, stream: Bool) -> [String: Any] {
         [
             "model": config.model,
-            "instructions": config.explanationStyle.prompt,
+            "instructions": config.systemPrompt,
             "input": config.explanationStyle.userPrompt(term: text, context: context),
             "temperature": 0.2,
             "stream": stream

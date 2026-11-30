@@ -115,7 +115,7 @@ final class OpenAICompatProvider: StreamingInterpretationProvider, LLMPinging {
             "temperature": 0.2,
             "stream": stream,
             "messages": [
-                ["role": "system", "content": config.explanationStyle.prompt],
+                ["role": "system", "content": config.systemPrompt],
                 ["role": "user", "content": config.explanationStyle.userPrompt(term: text, context: context)]
             ]
         ]

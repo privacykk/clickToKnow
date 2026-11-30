@@ -117,3 +117,22 @@ final class PopoverPlacementTests: XCTestCase {
         XCTAssertLessThanOrEqual(tall.y + 400, screen.maxY)
     }
 }
+
+/// 词条标题行文案（纯函数）：词条 + 来源徽标，字号字重分层保证扫读性。
+final class PopoverHeaderTests: XCTestCase {
+    /// LLM 结果：词条半粗体在前，来源徽标小字在后
+    func testLLMHeaderComposesTermAndBadge() {
+        let text = PopoverHeader.attributed(term: "helm", source: .llm)
+        XCTAssertEqual(text.string, "helm  ·  LLM")
+        let termFont = text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+        XCTAssertEqual(termFont, NSFont.systemFont(ofSize: 15, weight: .semibold))
+        let badgeFont = text.attribute(.font, at: text.length - 1, effectiveRange: nil) as? NSFont
+        XCTAssertEqual(badgeFont?.pointSize, 11)
+    }
+
+    /// 系统词典兜底结果：徽标区分来源，避免把词典释义误当 LLM 输出
+    func testDictionaryHeaderBadge() {
+        let text = PopoverHeader.attributed(term: "逾期费用", source: .systemDictionary)
+        XCTAssertEqual(text.string, "逾期费用  ·  系统词典")
+    }
+}
