@@ -3,7 +3,7 @@ import Foundation
 /// Anthropic 原生 Messages API（POST /v1/messages）客户端。
 /// 与 OpenAI 兼容协议的差异：x-api-key + anthropic-version 头鉴权（非 Bearer），
 /// system 是顶层字段（非 messages 数组元素），max_tokens 必填，响应取 content[].text。
-final class AnthropicProvider: StreamingInterpretationProvider, LLMPinging {
+final class AnthropicProvider: StreamingInterpretationProvider, StreamingFollowUpAsking, LLMPinging {
     typealias Config = LLMEndpointConfig
 
     /// API 版本头：锁 2023-06-01 这一稳定版本，避免服务端默认版本漂移改变行为
@@ -19,8 +19,60 @@ final class AnthropicProvider: StreamingInterpretationProvider, LLMPinging {
     }
 
     func interpret(_ text: String, context: String?) async throws -> Interpretation {
-        let data = try await send(body: queryBody(text, context: context, stream: false), timeout: nil)
+        let data = try await send(
+            body: queryBody(
+                system: config.systemPrompt,
+                user: config.explanationStyle.userPrompt(term: text, context: context),
+                stream: false
+            ),
+            timeout: nil
+        )
+        return Interpretation(term: text, content: try Self.content(from: data), source: .llm)
+    }
 
+    func interpretStreaming(
+        _ text: String, context: String?, onDelta: @escaping @MainActor (String) -> Void
+    ) async throws -> Interpretation {
+        let request = try makeRequest(
+            body: queryBody(
+                system: config.systemPrompt,
+                user: config.explanationStyle.userPrompt(term: text, context: context),
+                stream: true
+            ),
+            timeout: nil
+        )
+        return try await stream(request, term: text, onDelta: onDelta)
+    }
+
+    func ask(_ question: String, about text: String, context: String?) async throws -> Interpretation {
+        let data = try await send(
+            body: queryBody(
+                system: config.followUpSystemPrompt,
+                user: FollowUpPrompt.userPrompt(question: question, about: text, context: context),
+                stream: false
+            ),
+            timeout: nil
+        )
+        return Interpretation(term: question, content: try Self.content(from: data), source: .llm)
+    }
+
+    func askStreaming(
+        _ question: String, about text: String, context: String?,
+        onDelta: @escaping @MainActor (String) -> Void
+    ) async throws -> Interpretation {
+        let request = try makeRequest(
+            body: queryBody(
+                system: config.followUpSystemPrompt,
+                user: FollowUpPrompt.userPrompt(question: question, about: text, context: context),
+                stream: true
+            ),
+            timeout: nil
+        )
+        return try await stream(request, term: question, onDelta: onDelta)
+    }
+
+    /// 整包响应 → 清洗后的正文（释义与追问共用）
+    private static func content(from data: Data) throws -> String {
         let decoded: MessagesResponse
         do {
             decoded = try JSONDecoder().decode(MessagesResponse.self, from: data)
@@ -30,18 +82,14 @@ final class AnthropicProvider: StreamingInterpretationProvider, LLMPinging {
         guard let raw = decoded.content.first(where: { $0.type == "text" })?.text, !raw.isEmpty else {
             throw InterpretationError.badResponse
         }
-        return Interpretation(
-            term: text,
-            content: LLMProviderSupport.stripCodeFence(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-            source: .llm
-        )
+        return LLMProviderSupport.stripCodeFence(raw.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    func interpretStreaming(
-        _ text: String, context: String?, onDelta: @escaping @MainActor (String) -> Void
+    /// SSE 流式请求（释义与追问共用同一套事件解码）
+    private func stream(
+        _ request: URLRequest, term: String, onDelta: @escaping @MainActor (String) -> Void
     ) async throws -> Interpretation {
-        let request = try makeRequest(body: queryBody(text, context: context, stream: true), timeout: nil)
-        return try await EventStream.interpret(term: text, request: request, session: session, decode: { data in
+        try await EventStream.interpret(term: term, request: request, session: session, decode: { data in
             let event = try EventStream.decodeJSON(StreamEvent.self, from: data)
             switch event.type {
             case "content_block_start" where event.content_block?.type == "text":
@@ -55,10 +103,11 @@ final class AnthropicProvider: StreamingInterpretationProvider, LLMPinging {
         }, onDelta: onDelta)
     }
 
-    private func queryBody(_ text: String, context: String?, stream: Bool) -> [String: Any] {
+    /// 对话请求体：max_tokens 必填、system 顶层；释义与追问只差 system/user 两段文本
+    private func queryBody(system: String, user: String, stream: Bool) -> [String: Any] {
         var body = pingBody(maxTokens: 512)
-        body["system"] = config.systemPrompt
-        body["messages"] = [["role": "user", "content": config.explanationStyle.userPrompt(term: text, context: context)]]
+        body["system"] = system
+        body["messages"] = [["role": "user", "content": user]]
         body["temperature"] = 0.2
         if stream { body["stream"] = true }
         return body

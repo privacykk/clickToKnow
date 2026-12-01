@@ -14,7 +14,7 @@ ClickToKnow 是 macOS 菜单栏划词释义应用：全局快捷键取词（AX �
 
 ```bash
 swift build          # 构建（必须完整 Xcode 工具链，见下）
-swift test           # 全量单测（当前 279 项，含 1 项默认跳过的性能基准）
+swift test           # 全量单测（当前 337 项，含 1 项默认跳过的性能基准）
 ./Scripts/package.sh # 本机打包统一入口，产出 dist/ClickToKnow.app + dmg/zip
 ```
 
@@ -30,10 +30,10 @@ swift test           # 全量单测（当前 279 项，含 1 项默认跳过的�
 Sources/ClickToKnow/
 ├── App/            AppDelegate（查询编排）/ 菜单栏 / 设置窗口壳 / 系统设置直达
 ├── Selection/      全局快捷键（Carbon）+ AX 直读 + ⌘C 抓词事务 + 剪贴板保护
-├── Interpretation/ 提示词合成 + 四种 API 协议 Provider + 查询快照/缓存/指纹 + 连接测试
-├── Config/         AppConfig（UserDefaults 多配置）/ 钥匙串密钥存储 / 供应商预设 / 日志
+├── Interpretation/ 提示词合成 + 四种 API 协议 Provider（释义 / 追问）+ 查询快照/缓存/指纹 + 连接测试
+├── Config/         AppConfig（UserDefaults 多配置、追问开关与快捷词）/ 钥匙串密钥存储 / 供应商预设 / 日志
 ├── Status/         AppStatusModel 状态聚合 + 辅助功能授权三态 + 历史存储（SQLite）
-└── UI/             悬浮窗 ResultPopover / Markdown 渲染 / 设置中心 / 历史窗口
+└── UI/             悬浮窗 ResultPopover / 追问面板 FollowUpPanel / Markdown 渲染 / 设置中心 / 历史窗口
 Tests/ClickToKnowTests/   全部单测（网络 mock、密钥替身、独立 defaults suite）
 Scripts/                  打包 / 建签名证书 / 卸载
 docs/                     本地优化清单与方案（已 gitignore，不入库）
@@ -47,14 +47,19 @@ docs/                     本地优化清单与方案（已 gitignore，不入�
 - 查询顺序：内存缓存 → 匹配的本地历史（按指纹）→ 实际请求。「重新查询」绕过前两层。
 - 所有增量/成功/失败结果落地前必须过 `QuerySession.isCurrent(_:)` 代际校验；关闭弹窗 / 新查询 / 暂停都会让旧会话失效。
 - 加载态不排自动关闭（时间上限交给网络层：单请求 20s / 资源 45s），结果落地后才开始阅读倒计时。
+- **追问（对选中内容提问）走独立链路**：`ProviderFactory.makeFollowUpAsker(snapshot)` 只在 `usesLLM` 时返回 Provider；追问的选中文本 / 上下文 / 快照取自 `AppDelegate.pendingFollowUp`（与当前释义同一份快照），`invalidateCurrentQuery` 必须连带关闭追问面板。追问结果**不进内存缓存、不参与历史复用**（历史 fingerprint 留空），所以不升 `promptVersion` / `QueryFingerprint.version`。
+- 追问面板是释义弹窗的**伴随窗口**：打开期间通过 `ResultPopover.holdOpen` → `AutoCloseScheduler.setHeld` 按住倒计时；两者的「点击外部关闭」互相豁免对方 `windowNumber`；`Esc` 由追问面板优先消费（`escapeHandledByCompanion`），只关追问面板。
+- 「追问面板常驻」开关（`AppConfig.pinsFollowUpPanel`，默认开启）打开时，点外部**两个窗口都不关**：只让追问面板忽略外部点击没有用——点外部会先关释义弹窗，`invalidateCurrentQuery` 随即把追问面板连带关掉。两个判定入口（`FollowUpPanel.pinsOnOutsideClick` / `ResultPopover.companionHoldsOpen`）都用闭包实时读配置，属于纯 UI 开关：不广播、不进缓存键。
+- 追问面板的拖动入口固定为「标题区 `HeaderView` + 卡片空白」：`borderless + nonactivating` 面板没有标题栏，`HeaderView` 覆写 `hitTest` 才不会被 `NSTextField` 吞掉按下事件；输入区必须反向禁止背景拖动（点击聚焦输入框）。拖动后靠 `pinnedTopLeft` 钉住顶边，流式内容变高只向下长。
 
 ### 提示词与指纹
 - 系统提示词合成单点收敛在 `ExplanationStyle.systemPrompt(outputLanguage:customPrompt:)`，四种协议统一经 `LLMEndpointConfig.systemPrompt` 取用。自定义提示词是**附加要求**，不替换模板。
+- 追问有独立的提示词合成 `FollowUpPrompt.systemPrompt(userPrompt:)`（经 `LLMEndpointConfig.followUpSystemPrompt` 取用）：不套释义模板的字段格式，但沿用输出语言与自定义要求两条约束；用户消息固定「问题在前、选中文本围栏包裹、上下文可选（空串等同 nil）」。
 - 缓存键必须覆盖所有改变释义内容的输入：来源（词典/LLM）、词条（保留大小写）、上下文摘要、端点、模型、协议、配置 id、模板、输出语言、自定义提示词摘要。
 - **提示词语义或指纹维度变化时，必须递增 `InterpretationCache.promptVersion` 与 `QueryFingerprint.version`**；历史指纹由缓存键派生，两处不得漂移。自定义提示词只以 SHA-256 摘要进指纹，原文不落日志与历史库。
 
 ### 配置与状态
-- `AppConfig` 任何写配置的入口（setter / 密钥读写 / profile 增删）都必须发 `llmConfigChangedNotification`：AppDelegate 据此清内存缓存，AppStatusModel 据此刷新。漏发 = 跨页状态过期 + 旧缓存串味。
+- `AppConfig` 任何写配置的入口（setter / 密钥读写 / profile 增删）都必须发 `llmConfigChangedNotification`：AppDelegate 据此清内存缓存，AppStatusModel 据此刷新。漏发 = 跨页状态过期 + 旧缓存串味。**唯一例外**是不改变释义内容、也不进缓存键的纯 UI 开关（`showsFollowUpPrompt` / `followUpShortcuts`）：它们刻意不广播，否则 AppDelegate 会清缓存并关掉正在展示的弹窗。
 - LLM 可用性判定唯一口径是 `AppConfig.LLMStatus` 三态（notConfigured / missingKey / ready），任何页面不得自行用布尔值重新推断。
 - 密钥读取优先级：环境变量 → 本次运行 → 按 profile 的钥匙串条目 → 已归属的遗留明文。密钥按 profile 隔离写入（`setAPIKey(_:for:)`）。
 
@@ -66,9 +71,10 @@ docs/                     本地优化清单与方案（已 gitignore，不入�
 
 - 注释用中文：属性/类型用 `///` 文档注释，实现细节用 `//` 行内说明；解释「为什么」而非复述代码。
 - **持久化 rawValue 是契约**：`APIProtocol` / `ExplanationStyle` / `OutputLanguage` 等枚举的 rawValue 直接进 UserDefaults / SQLite，已发布值不得修改（`openAICompatible` 是保留的历史键名）。
-- SwiftUI 约束：设置窗口固定 contentSize（当前高 600）不可调大小，加行要评估高度；`NSViewRepresentable` 进 Form 必须 `.frame(maxWidth: .infinity)` 否则塌陷为 0 宽。
-- 设置中心交互分工：LLM 页只做「结论卡 + 列表」，字段编辑与连接测试一律进弹窗（`LLMProfileEditorSheet` / `CustomPromptEditorSheet`）；快捷键页先录制后「应用」两步式。弹窗提示分校验错误（红）与中性信息（secondary）两级。
-- 新增 LLM 协议：实现 `InterpretationProvider`（可选 `StreamingInterpretationProvider` / `LLMPinging`），在 `ProviderFactory` 注册；请求统一走 `LLMProviderSupport.makeSession()`。
+- SwiftUI 约束：设置窗口固定 contentSize（当前高 660）不可调大小，加行要评估高度；`NSViewRepresentable` 进 Form 必须 `.frame(maxWidth: .infinity)` 否则塌陷为 0 宽。
+- 设置中心交互分工：LLM 页只做「结论卡 + 列表」，字段编辑与连接测试一律进弹窗（`LLMProfileEditorSheet` / `CustomPromptEditorSheet` / `FollowUpShortcutsEditorSheet`）；快捷键页先录制后「应用」两步式。弹窗提示分校验错误（红）与中性信息（secondary）两级。
+- 新增 LLM 协议：实现 `InterpretationProvider`（可选 `StreamingInterpretationProvider` / `LLMPinging` / `StreamingFollowUpAsking`），在 `ProviderFactory` 注册；请求统一走 `LLMProviderSupport.makeSession()`。释义与追问只差 system/user 两段文本，请求体构造必须复用同一个 body 函数，不得复制粘贴鉴权与消息结构。
+- `nonactivating` 面板要接收键盘输入必须子类放开 `canBecomeKey`（见 `FollowUpPanel.KeyablePanel`），不要改成激活应用抢前台焦点；无边框窗口的高度不能依赖 `systemLayoutSizeFitting`（NSStackView 不支持），用「根视图给足高度 → 两次 `layoutSubtreeIfNeeded()` → 量内容 frame」回填。
 
 ## 测试规范
 

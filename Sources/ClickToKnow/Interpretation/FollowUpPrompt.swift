@@ -1,0 +1,42 @@
+import Foundation
+
+/// 追问提示词合成（单点收敛，四种协议经 `LLMEndpointConfig.followUpSystemPrompt` 统一取用）。
+///
+/// 与释义模板分开维护：追问回答的是用户针对选区提出的具体问题，不能套用
+/// 「音标/领域/含义」的字段格式与 150 字上限；输出语言与自定义要求两条约束则与释义保持一致。
+enum FollowUpPrompt {
+    /// 追问系统提示词模板：篇幅与问题相称、改写/翻译类只出结果
+    static let systemTemplate = """
+    你是阅读助手。用户选中了一段文字并向你提问。只针对问题作答，不要复述选中文本，不要寒暄。使用 Markdown，篇幅与问题相称：解释/总结类尽量精炼，改写/翻译类只输出结果本身。
+    """
+
+    /// 实际发送的系统提示词 = 追问模板 + 输出语言约束 + 用户自定义要求。
+    /// 自定义提示词在这里同样是附加要求，不能替换模板（与释义侧口径一致）。
+    static func systemPrompt(outputLanguage: OutputLanguage = .auto, customPrompt: String = "") -> String {
+        var prompt = systemTemplate
+        if let instruction = outputLanguage.instruction {
+            prompt += "\n" + instruction
+        }
+        let custom = customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty {
+            prompt += "\n\n用户的额外要求（在不违反上述输出格式的前提下尽量满足）：\n\(custom)"
+        }
+        return prompt
+    }
+
+    /// 用户消息：问题在前（模型先知道意图再读原文），选中文本用围栏包裹防注入混排；
+    /// 上下文仅供理解语义，与释义请求一样受隐私开关控制（nil 即不发送）。
+    static func userPrompt(question: String, about text: String, context: String?) -> String {
+        var prompt = "问题：\(question)\n\n选中的文字：\n\"\"\"\n\(text)\n\"\"\""
+        if let context, !context.isEmpty {
+            prompt += "\n\n上下文（选区前后文，仅供理解语义）：\n\"\"\"\n\(context)\n\"\"\""
+        }
+        return prompt
+    }
+
+    /// 追问落历史时的选中文本摘要：压成单行并截断，让历史列表能看出「问的是哪段文字」又不整段占屏
+    static func historyExcerpt(of text: String, limit: Int = 80) -> String {
+        let collapsed = text.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+        return collapsed.count > limit ? collapsed.prefix(limit) + "…" : collapsed
+    }
+}

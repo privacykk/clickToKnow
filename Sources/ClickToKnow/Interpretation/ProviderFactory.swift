@@ -51,4 +51,11 @@ enum ProviderFactory {
             return GeminiProvider(config: endpoint)
         }
     }
+
+    /// 按快照装配追问 Provider：只有真正走 LLM 的协议实现才具备追问能力——
+    /// 系统词典回答不了问题，走词典兜底时返回 nil，调用方据此隐藏「提问」入口。
+    static func makeFollowUpAsker(_ snapshot: QuerySnapshot) -> (any FollowUpAsking)? {
+        guard snapshot.usesLLM else { return nil }
+        return make(snapshot) as? any FollowUpAsking
+    }
 }

@@ -6,6 +6,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusBarController: StatusBarController?
     private var selectionMonitor: SelectionMonitor?
     private var popover: ResultPopover?
+    /// 对选中内容提问的伴随面板（释义弹窗「提问」按钮打开；懒创建复用）
+    private var followUpPanel: FollowUpPanel?
+    /// 当前释义可供追问的素材：选中文本、上下文与查询时的配置快照。
+    /// 只在本次查询真正走 LLM 时非 nil（系统词典回答不了问题），释义关闭/新查询即清空。
+    private var pendingFollowUp: (text: String, context: String?, snapshot: QuerySnapshot)?
     /// 应用状态聚合模型（状态页数据源）
     private let statusModel = AppStatusModel()
     /// 快捷键绑定变更监听（AppConfig 广播后刷新状态页）
@@ -90,6 +95,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover?.onClose = { [weak self] in
             self?.invalidateCurrentQuery()
         }
+        // 「提问」：对当前释义的选中文本继续追问，打开伴随面板
+        popover?.onAsk = { [weak self] in
+            self?.presentFollowUp()
+        }
+        popover?.companionWindowNumbers = { [weak self] in
+            guard let panel = self?.followUpPanel, panel.isVisible else { return [] }
+            return [panel.windowNumber]
+        }
+        popover?.escapeHandledByCompanion = { [weak self] in
+            self?.followUpPanel?.handlesEscape() == true
+        }
+        // 追问面板「常驻」：此时点外部既不关追问面板，也不关释义弹窗
+        popover?.companionHoldsOpen = { [weak self] in
+            AppConfig.shared.pinsFollowUpPanel && self?.followUpPanel?.isVisible == true
+        }
         // 菜单栏「暂停取词」开关：暂停期间不应再有在途查询落到 UI
         statusBarController?.onTogglePause = { [weak self] paused in
             self?.invalidateCurrentQuery()
@@ -105,6 +125,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         currentRequest?.cancel()
         currentRequest = nil
         currentReuseSourceID = nil
+        // 释义已失效：建立在它之上的追问面板一并关闭，素材清空
+        followUpPanel?.close()
+        pendingFollowUp = nil
         querySession.invalidate()
     }
 
@@ -244,6 +267,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 中途改配置/切模型不会让「按旧端点请求的结果写进新配置的缓存键」
         let snapshot = ProviderFactory.snapshot()
         let requestContext = snapshot.contextForRequest(context)
+        // 只有真正走 LLM 的释义才支持追问（系统词典回答不了问题）；上下文沿用隐私开关裁剪后的结果
+        pendingFollowUp = snapshot.usesLLM ? (text, requestContext, snapshot) : nil
 
         // 缓存键含来源、上下文与配置指纹：换供应商/模型、同词不同上下文、词典与 LLM 之间都不串
         let cacheKey = InterpretationCache.key(
@@ -347,7 +372,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let body = "_来自本地历史（\(stamp)）_\n\n" + interpretation.content
         popover?.show(
             MarkdownRenderer.render(body), at: location, result: interpretation, retry: retry,
-            toggleFavorite: { HistoryStore.shared.toggleFavorite(id: entry.id) }
+            toggleFavorite: { HistoryStore.shared.toggleFavorite(id: entry.id) },
+            askEnabled: followUpAvailable
         )
     }
 
@@ -355,7 +381,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ result: Interpretation, at location: NSPoint, historyID: HistoryEntry.ID?, retry: @escaping () -> Void
     ) {
         popover?.show(MarkdownRenderer.render(result.content), at: location, result: result, retry: retry,
-                      toggleFavorite: historyID.map { id in { HistoryStore.shared.toggleFavorite(id: id) } })
+                      toggleFavorite: historyID.map { id in { HistoryStore.shared.toggleFavorite(id: id) } },
+                      askEnabled: followUpAvailable)
+    }
+
+    /// 「提问」入口是否展示：设置开关打开且本次释义有可追问的素材
+    private var followUpAvailable: Bool {
+        pendingFollowUp != nil && AppConfig.shared.showsFollowUpPrompt
+    }
+
+    // MARK: - 对选中内容提问
+
+    /// 释义弹窗「提问」：按查询时的快照装配追问输入，面板贴在释义旁，释义暂停自动关闭
+    private func presentFollowUp() {
+        guard let pending = pendingFollowUp,
+              let asker = ProviderFactory.makeFollowUpAsker(pending.snapshot),
+              let anchor = popover?.frame, popover?.isVisible == true else { return }
+        let panel = followUpPanel ?? FollowUpPanel()
+        followUpPanel = panel
+        panel.companionWindowNumbers = { [weak self] in
+            guard let popover = self?.popover, popover.isVisible else { return [] }
+            return [popover.windowNumber]
+        }
+        panel.onClose = { [weak self] in
+            self?.popover?.holdOpen(false)
+        }
+        panel.onAnswered = { [weak self] question, result in
+            self?.recordFollowUp(question, result)
+        }
+        // 常驻开关实时读取：设置页切换后无需重开面板
+        panel.pinsOnOutsideClick = { AppConfig.shared.pinsFollowUpPanel }
+        popover?.holdOpen(true)
+        panel.show(
+            FollowUpPanel.Input(
+                selectedText: pending.text, context: pending.context, modelName: pending.snapshot.model,
+                shortcuts: AppConfig.shared.followUpShortcuts,
+                streams: pending.snapshot.streamsResults, asker: asker
+            ),
+            beside: anchor
+        )
+    }
+
+    /// 追问落历史：词条 = 问题，正文前置选中文本摘要；指纹留空只供浏览、不参与自动复用——
+    /// 现有指纹维度没有「问题」这一维，硬塞进去要升版本让全部旧历史失效，不值得
+    private func recordFollowUp(_ question: String, _ result: Interpretation) {
+        guard AppConfig.shared.recordsQueryHistory, let pending = pendingFollowUp else { return }
+        let excerpt = FollowUpPrompt.historyExcerpt(of: pending.text)
+        let entry = Interpretation(
+            term: question, content: "_针对：\(excerpt)_\n\n" + result.content, source: .llm
+        )
+        HistoryStore.shared.add(entry, model: pending.snapshot.historyModel, fingerprint: nil)
     }
 
     /// 展示失败提示：附设置入口指引，便于自查配置

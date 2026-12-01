@@ -3,7 +3,7 @@ import Foundation
 /// OpenAI Responses API（POST /responses）客户端。
 /// 与 Chat Completions 的差异：instructions 是顶层字段（替代 system message），input 可直接为字符串，
 /// 响应在 output[] 里按 type 分块（reasoning/message 交错），文本在 message 的 output_text 块中。
-final class OpenAIResponsesProvider: StreamingInterpretationProvider, LLMPinging {
+final class OpenAIResponsesProvider: StreamingInterpretationProvider, StreamingFollowUpAsking, LLMPinging {
     typealias Config = LLMEndpointConfig
 
     private let config: Config
@@ -16,15 +16,66 @@ final class OpenAIResponsesProvider: StreamingInterpretationProvider, LLMPinging
     }
 
     func interpret(_ text: String, context: String?) async throws -> Interpretation {
-        let data = try await send(body: queryBody(text, context: context, stream: false), timeout: nil)
+        let data = try await send(
+            body: queryBody(
+                system: config.systemPrompt,
+                user: config.explanationStyle.userPrompt(term: text, context: context),
+                stream: false
+            ),
+            timeout: nil
+        )
+        return Interpretation(term: text, content: try Self.content(from: data), source: .llm)
+    }
 
+    func interpretStreaming(
+        _ text: String, context: String?, onDelta: @escaping @MainActor (String) -> Void
+    ) async throws -> Interpretation {
+        let request = try makeRequest(
+            body: queryBody(
+                system: config.systemPrompt,
+                user: config.explanationStyle.userPrompt(term: text, context: context),
+                stream: true
+            ),
+            timeout: nil
+        )
+        return try await stream(request, term: text, onDelta: onDelta)
+    }
+
+    func ask(_ question: String, about text: String, context: String?) async throws -> Interpretation {
+        let data = try await send(
+            body: queryBody(
+                system: config.followUpSystemPrompt,
+                user: FollowUpPrompt.userPrompt(question: question, about: text, context: context),
+                stream: false
+            ),
+            timeout: nil
+        )
+        return Interpretation(term: question, content: try Self.content(from: data), source: .llm)
+    }
+
+    func askStreaming(
+        _ question: String, about text: String, context: String?,
+        onDelta: @escaping @MainActor (String) -> Void
+    ) async throws -> Interpretation {
+        let request = try makeRequest(
+            body: queryBody(
+                system: config.followUpSystemPrompt,
+                user: FollowUpPrompt.userPrompt(question: question, about: text, context: context),
+                stream: true
+            ),
+            timeout: nil
+        )
+        return try await stream(request, term: question, onDelta: onDelta)
+    }
+
+    /// 整包响应 → 清洗后的正文：output 里可能混有 reasoning 项，取第一个 message 项的第一段 output_text
+    private static func content(from data: Data) throws -> String {
         let decoded: ResponsesReply
         do {
             decoded = try JSONDecoder().decode(ResponsesReply.self, from: data)
         } catch {
             throw InterpretationError.badResponse
         }
-        // output 里可能混有 reasoning 项，取第一个 message 项的第一段 output_text
         let raw = decoded.output
             .first { $0.type == "message" }?
             .content?.first { $0.type == "output_text" }?
@@ -32,18 +83,14 @@ final class OpenAIResponsesProvider: StreamingInterpretationProvider, LLMPinging
         guard let raw, !raw.isEmpty else {
             throw InterpretationError.badResponse
         }
-        return Interpretation(
-            term: text,
-            content: LLMProviderSupport.stripCodeFence(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-            source: .llm
-        )
+        return LLMProviderSupport.stripCodeFence(raw.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    func interpretStreaming(
-        _ text: String, context: String?, onDelta: @escaping @MainActor (String) -> Void
+    /// SSE 流式请求（释义与追问共用同一套事件解码）
+    private func stream(
+        _ request: URLRequest, term: String, onDelta: @escaping @MainActor (String) -> Void
     ) async throws -> Interpretation {
-        let request = try makeRequest(body: queryBody(text, context: context, stream: true), timeout: nil)
-        return try await EventStream.interpret(term: text, request: request, session: session, decode: { data in
+        try await EventStream.interpret(term: term, request: request, session: session, decode: { data in
             let event = try EventStream.decodeJSON(StreamEvent.self, from: data)
             switch event.type {
             case "response.output_text.delta": return .append(event.delta ?? "")
@@ -54,11 +101,12 @@ final class OpenAIResponsesProvider: StreamingInterpretationProvider, LLMPinging
         }, onDelta: onDelta)
     }
 
-    private func queryBody(_ text: String, context: String?, stream: Bool) -> [String: Any] {
+    /// 对话请求体：instructions 顶层替代 system message；释义与追问只差两段文本
+    private func queryBody(system: String, user: String, stream: Bool) -> [String: Any] {
         [
             "model": config.model,
-            "instructions": config.systemPrompt,
-            "input": config.explanationStyle.userPrompt(term: text, context: context),
+            "instructions": system,
+            "input": user,
             "temperature": 0.2,
             "stream": stream
         ]

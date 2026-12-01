@@ -25,6 +25,24 @@ protocol StreamingInterpretationProvider: InterpretationProvider {
     ) async throws -> Interpretation
 }
 
+/// 可选的追问能力：针对已释义的选中文本回答用户的任意问题（释义弹窗「提问」入口）。
+/// 单独成协议而不是塞进 InterpretationProvider：系统词典兜底回答不了问题，
+/// ProviderFactory 据此判定能否追问（走词典时入口直接隐藏）。
+/// 约定：返回的 `Interpretation.term` 承载问题本身（历史列表以问题作标题），content 为回答。
+protocol FollowUpAsking: InterpretationProvider {
+    func ask(_ question: String, about text: String, context: String?) async throws -> Interpretation
+}
+
+/// 追问的流式能力，语义与 StreamingInterpretationProvider 一致（onDelta 回调累积正文）
+protocol StreamingFollowUpAsking: FollowUpAsking {
+    func askStreaming(
+        _ question: String,
+        about text: String,
+        context: String?,
+        onDelta: @escaping @MainActor (String) -> Void
+    ) async throws -> Interpretation
+}
+
 enum InterpretationError: Error {
     case notFound
     case badResponse

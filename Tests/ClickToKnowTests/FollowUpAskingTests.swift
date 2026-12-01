@@ -1,0 +1,244 @@
+import XCTest
+
+@testable import ClickToKnow
+
+/// 追问请求（FollowUpAsking）：四种协议都必须「追问模板做 system、问题在前做 user」，
+/// 返回的 term 承载问题（历史列表标题），content 是回答。
+/// 全部经 MockURLProtocol，不发真实请求。
+@MainActor
+final class FollowUpAskingTests: XCTestCase {
+    private let question = "这段话的核心论点是什么？"
+    private let text = "ClickToKnow 是一款划词释义工具。"
+    private let context = "选区前后的语境"
+
+    override func tearDown() {
+        MockURLProtocol.responder = nil
+        super.tearDown()
+    }
+
+    private func session() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        return URLSession(configuration: configuration)
+    }
+
+    /// 记录请求体并返回固定响应
+    private func stub(_ response: String, validate: @escaping (URLRequest) throws -> Void = { _ in }) {
+        MockURLProtocol.responder = { request in
+            try validate(request)
+            let url = try XCTUnwrap(request.url)
+            let http = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+            return (http, Data(response.utf8))
+        }
+    }
+
+    private func sse(_ events: [String]) -> String {
+        events.map { "data: \($0)\r\n\r\n" }.joined()
+    }
+
+    private static func body(of request: URLRequest) throws -> [String: Any] {
+        let data = try XCTUnwrap(TestHelpers.bodyData(of: request))
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    private let endpoint = LLMEndpointConfig(
+        baseURL: "https://example.com", apiKey: "test", model: "model", customPrompt: "只回答要点"
+    )
+
+    /// 四条断言共用：system 必须是追问模板（含自定义要求、不含释义字段），user 必须是问题在前的追问消息；
+    /// 非流式请求体的 stream 键可以为缺省或 false，但绝不能是 true（反之流式必须显式为 true）
+    private func assertFollowUpPayload(
+        system: String?, user: String?, stream: Bool?, streaming: Bool = false,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertEqual(system, endpoint.followUpSystemPrompt, "system 应为追问模板", file: file, line: line)
+        XCTAssertFalse(system?.contains("音标") ?? true, "不得混入释义模板字段", file: file, line: line)
+        XCTAssertEqual(user, FollowUpPrompt.userPrompt(question: question, about: text, context: context), file: file, line: line)
+        if streaming {
+            XCTAssertEqual(stream, true, "流式追问必须显式开 stream", file: file, line: line)
+        } else {
+            XCTAssertNotEqual(stream, true, "非流式追问不得开 stream", file: file, line: line)
+        }
+    }
+
+    private func assertResult(_ result: Interpretation, answer: String, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(result.term, question, "term 承载问题（历史列表标题）", file: file, line: line)
+        XCTAssertEqual(result.content, answer, file: file, line: line)
+        XCTAssertEqual(result.source, .llm, file: file, line: line)
+    }
+
+    // MARK: - OpenAI Chat Completions
+
+    func test_openAICompatibleAskSendsSystemAndUserMessages() async throws {
+        var captured: URLRequest?
+        stub(#"{"choices":[{"message":{"content":"**论点**：划词即释义"}}]}"#) { captured = $0 }
+        let provider = OpenAICompatProvider(config: endpoint, session: session())
+
+        let result = try await provider.ask(question, about: text, context: context)
+
+        let json = try Self.body(of: XCTUnwrap(captured))
+        XCTAssertEqual(json["model"] as? String, "model")
+        let messages = try XCTUnwrap(json["messages"] as? [[String: String]])
+        XCTAssertEqual(messages.count, 2)
+        XCTAssertEqual(messages[0]["role"], "system")
+        XCTAssertEqual(messages[1]["role"], "user")
+        assertFollowUpPayload(system: messages[0]["content"], user: messages[1]["content"], stream: json["stream"] as? Bool)
+        assertResult(result, answer: "**论点**：划词即释义")
+    }
+
+    func test_openAICompatibleAskStreamingUsesFollowUpPromptAndAccumulates() async throws {
+        var captured: URLRequest?
+        stub(sse([
+            #"{"choices":[{"delta":{"role":"assistant"}}]}"#,
+            #"{"choices":[{"delta":{"content":"论点一"}}]}"#,
+            #"{"choices":[{"delta":{"content":"；论点二"}}]}"#,
+            "[DONE]",
+        ])) { captured = $0 }
+        let provider = OpenAICompatProvider(config: endpoint, session: session())
+
+        var deltas: [String] = []
+        let result = try await provider.askStreaming(question, about: text, context: context) { deltas.append($0) }
+
+        let json = try Self.body(of: XCTUnwrap(captured))
+        let messages = try XCTUnwrap(json["messages"] as? [[String: String]])
+        assertFollowUpPayload(system: messages[0]["content"], user: messages[1]["content"], stream: json["stream"] as? Bool, streaming: true)
+        XCTAssertEqual(deltas, ["论点一", "论点一；论点二"], "流式追问同样逐增量回调累积正文")
+        XCTAssertEqual(result.content, "论点一；论点二")
+    }
+
+    // MARK: - Anthropic Messages
+
+    func test_anthropicAskSendsSystemTopLevelWithMaxTokens() async throws {
+        var captured: URLRequest?
+        stub(#"{"content":[{"type":"text","text":"划词即释义"}]}"#) { captured = $0 }
+        let provider = AnthropicProvider(config: endpoint, session: session())
+
+        let result = try await provider.ask(question, about: text, context: context)
+
+        let request = try XCTUnwrap(captured)
+        XCTAssertEqual(request.url?.path, "/v1/messages")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "x-api-key"), "test")
+        let json = try Self.body(of: request)
+        XCTAssertEqual(json["max_tokens"] as? Int, 512, "max_tokens 必填")
+        let messages = try XCTUnwrap(json["messages"] as? [[String: String]])
+        XCTAssertEqual(messages.count, 1)
+        XCTAssertEqual(messages[0]["role"], "user")
+        assertFollowUpPayload(system: json["system"] as? String, user: messages[0]["content"], stream: json["stream"] as? Bool)
+        assertResult(result, answer: "划词即释义")
+    }
+
+    func test_anthropicAskStreamingDecodesTextDeltas() async throws {
+        stub(sse([
+            #"{"type":"content_block_start","content_block":{"type":"text","text":""}}"#,
+            #"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hidden"}}"#,
+            #"{"type":"content_block_delta","delta":{"type":"text_delta","text":"划词"}}"#,
+            #"{"type":"content_block_delta","delta":{"type":"text_delta","text":"即释义"}}"#,
+            #"{"type":"message_stop"}"#,
+        ]))
+        let provider = AnthropicProvider(config: endpoint, session: session())
+
+        var deltas: [String] = []
+        let result = try await provider.askStreaming(question, about: text, context: nil) { deltas.append($0) }
+
+        XCTAssertEqual(deltas, ["划词", "划词即释义"], "thinking 增量不得泄漏到正文")
+        assertResult(result, answer: "划词即释义")
+    }
+
+    // MARK: - OpenAI Responses
+
+    func test_openAIResponsesAskPutsInstructionsAndInputAtTopLevel() async throws {
+        var captured: URLRequest?
+        stub(#"{"output":[{"type":"reasoning","summary":[]},{"type":"message","content":[{"type":"output_text","text":"要点：划词"}]}]}"#) { captured = $0 }
+        let provider = OpenAIResponsesProvider(config: endpoint, session: session())
+
+        let result = try await provider.ask(question, about: text, context: context)
+
+        let request = try XCTUnwrap(captured)
+        XCTAssertEqual(request.url?.path, "/responses")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer test")
+        let json = try Self.body(of: request)
+        XCTAssertNil(json["messages"], "Responses 协议没有 messages，system 走顶层 instructions")
+        assertFollowUpPayload(system: json["instructions"] as? String, user: json["input"] as? String, stream: json["stream"] as? Bool)
+        assertResult(result, answer: "要点：划词")
+    }
+
+    // MARK: - Gemini
+
+    func test_geminiAskSendsSystemInstructionAndContents() async throws {
+        var captured: URLRequest?
+        stub(#"{"candidates":[{"content":{"parts":[{"text":"hidden","thought":true},{"text":"划词即释义"}]}}]}"#) { captured = $0 }
+        let provider = GeminiProvider(config: endpoint, session: session())
+
+        let result = try await provider.ask(question, about: text, context: context)
+
+        let request = try XCTUnwrap(captured)
+        XCTAssertEqual(request.url?.path, "/models/model:generateContent", "非流式走 generateContent")
+        XCTAssertNil(request.url?.query)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "x-goog-api-key"), "test")
+        let json = try Self.body(of: request)
+        let system = try XCTUnwrap((json["systemInstruction"] as? [String: Any])?["parts"] as? [[String: String]])
+        let contents = try XCTUnwrap(json["contents"] as? [[String: Any]])
+        XCTAssertEqual(contents.count, 1)
+        XCTAssertEqual(contents[0]["role"] as? String, "user")
+        let parts = try XCTUnwrap(contents[0]["parts"] as? [[String: String]])
+        assertFollowUpPayload(system: system.first?["text"], user: parts.first?["text"], stream: nil)
+        assertResult(result, answer: "划词即释义")
+    }
+
+    /// 追问不传上下文（隐私开关关闭）：user 消息里不得出现「上下文」段落
+    func test_askWithoutContextOmitsContextSection() async throws {
+        var captured: URLRequest?
+        stub(#"{"choices":[{"message":{"content":"ok"}}]}"#) { captured = $0 }
+        _ = try await OpenAICompatProvider(config: endpoint, session: session())
+            .ask(question, about: text, context: nil)
+
+        let json = try Self.body(of: XCTUnwrap(captured))
+        let messages = try XCTUnwrap(json["messages"] as? [[String: String]])
+        let user = try XCTUnwrap(messages[1]["content"])
+        XCTAssertFalse(user.contains("上下文"))
+        XCTAssertFalse(user.contains(context), "未提供上下文时原文不得泄漏进请求")
+    }
+}
+
+/// 按快照装配追问 Provider：只有真正走 LLM 时才有追问能力。
+@MainActor
+final class FollowUpFactoryTests: XCTestCase {
+    private func snapshot(
+        apiProtocol: APIProtocol, baseURL: String = "https://api.example.com", model: String = "m",
+        apiKey: String = "k", localDictionaryOnly: Bool = false
+    ) -> QuerySnapshot {
+        QuerySnapshot(
+            profileID: UUID(), apiProtocol: apiProtocol, baseURL: baseURL, model: model,
+            apiKey: apiKey, localDictionaryOnly: localDictionaryOnly
+        )
+    }
+
+    /// 无配置 / 缺密钥走词典兜底：系统词典回答不了问题，返回 nil 让入口隐藏
+    func test_makeFollowUpAskerIsNilForDictionaryFallback() {
+        XCTAssertNil(ProviderFactory.makeFollowUpAsker(
+            .init(profileID: nil, apiProtocol: .openAICompatible, baseURL: "", model: "", apiKey: "")
+        ))
+        XCTAssertNil(ProviderFactory.makeFollowUpAsker(snapshot(apiProtocol: .openAICompatible, apiKey: "")))
+    }
+
+    /// 开了「仅本地词典」：即使配置齐全也不得把选中文本发给任何供应商
+    func test_makeFollowUpAskerIsNilWhenLocalDictionaryOnly() {
+        XCTAssertNil(ProviderFactory.makeFollowUpAsker(snapshot(apiProtocol: .anthropic, localDictionaryOnly: true)))
+    }
+
+    /// 四种协议都要具备流式追问能力（面板按 streamsResults 二选一调用）
+    func test_makeFollowUpAskerYieldsStreamingAskerPerProtocol() {
+        let expectations: [(APIProtocol, (any FollowUpAsking) -> Bool)] = [
+            (.openAICompatible, { $0 is OpenAICompatProvider }),
+            (.openAIResponses, { $0 is OpenAIResponsesProvider }),
+            (.anthropic, { $0 is AnthropicProvider }),
+            (.gemini, { $0 is GeminiProvider }),
+        ]
+        for (apiProtocol, isExpectedType) in expectations {
+            let asker = ProviderFactory.makeFollowUpAsker(snapshot(apiProtocol: apiProtocol))
+            XCTAssertNotNil(asker, "\(apiProtocol.rawValue) 应可追问")
+            XCTAssertTrue(asker.map(isExpectedType) ?? false, "应按协议装配对应 Provider")
+            XCTAssertTrue(asker is any StreamingFollowUpAsking, "\(apiProtocol.rawValue) 应支持流式追问")
+        }
+    }
+}

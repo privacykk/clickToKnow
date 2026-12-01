@@ -3,7 +3,7 @@ import Foundation
 /// Gemini 原生 generateContent API（POST /models/{model}:generateContent）客户端。
 /// 与 OpenAI 协议的差异：x-goog-api-key 头鉴权、systemInstruction 是顶层字段、
 /// 对话内容在 contents[].parts[]，响应取 candidates[0].content.parts[].text。
-final class GeminiProvider: StreamingInterpretationProvider, LLMPinging {
+final class GeminiProvider: StreamingInterpretationProvider, StreamingFollowUpAsking, LLMPinging {
     typealias Config = LLMEndpointConfig
 
     private let config: Config
@@ -16,8 +16,56 @@ final class GeminiProvider: StreamingInterpretationProvider, LLMPinging {
     }
 
     func interpret(_ text: String, context: String?) async throws -> Interpretation {
-        let data = try await send(body: queryBody(text, context: context), timeout: nil)
+        let data = try await send(
+            body: queryBody(
+                system: config.systemPrompt,
+                user: config.explanationStyle.userPrompt(term: text, context: context)
+            ),
+            timeout: nil
+        )
+        return Interpretation(term: text, content: try Self.content(from: data), source: .llm)
+    }
 
+    func interpretStreaming(
+        _ text: String, context: String?, onDelta: @escaping @MainActor (String) -> Void
+    ) async throws -> Interpretation {
+        let request = try makeRequest(
+            body: queryBody(
+                system: config.systemPrompt,
+                user: config.explanationStyle.userPrompt(term: text, context: context)
+            ),
+            timeout: nil, stream: true
+        )
+        return try await stream(request, term: text, onDelta: onDelta)
+    }
+
+    func ask(_ question: String, about text: String, context: String?) async throws -> Interpretation {
+        let data = try await send(
+            body: queryBody(
+                system: config.followUpSystemPrompt,
+                user: FollowUpPrompt.userPrompt(question: question, about: text, context: context)
+            ),
+            timeout: nil
+        )
+        return Interpretation(term: question, content: try Self.content(from: data), source: .llm)
+    }
+
+    func askStreaming(
+        _ question: String, about text: String, context: String?,
+        onDelta: @escaping @MainActor (String) -> Void
+    ) async throws -> Interpretation {
+        let request = try makeRequest(
+            body: queryBody(
+                system: config.followUpSystemPrompt,
+                user: FollowUpPrompt.userPrompt(question: question, about: text, context: context)
+            ),
+            timeout: nil, stream: true
+        )
+        return try await stream(request, term: question, onDelta: onDelta)
+    }
+
+    /// 整包响应 → 清洗后的正文（释义与追问共用）
+    private static func content(from data: Data) throws -> String {
         let decoded: GenerateContentResponse
         do {
             decoded = try JSONDecoder().decode(GenerateContentResponse.self, from: data)
@@ -28,19 +76,15 @@ final class GeminiProvider: StreamingInterpretationProvider, LLMPinging {
         guard !raw.isEmpty else {
             throw InterpretationError.badResponse
         }
-        return Interpretation(
-            term: text,
-            content: LLMProviderSupport.stripCodeFence(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-            source: .llm
-        )
+        return LLMProviderSupport.stripCodeFence(raw.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    func interpretStreaming(
-        _ text: String, context: String?, onDelta: @escaping @MainActor (String) -> Void
+    /// SSE 流式请求（释义与追问共用同一套事件解码）
+    private func stream(
+        _ request: URLRequest, term: String, onDelta: @escaping @MainActor (String) -> Void
     ) async throws -> Interpretation {
-        let request = try makeRequest(body: queryBody(text, context: context), timeout: nil, stream: true)
-        return try await EventStream.interpret(
-            term: text, request: request, session: session,
+        try await EventStream.interpret(
+            term: term, request: request, session: session,
             decode: { data in
                 let chunk = try EventStream.decodeJSON(GenerateContentResponse.self, from: data)
                 guard chunk.error == nil else { throw InterpretationError.badResponse }
@@ -53,11 +97,11 @@ final class GeminiProvider: StreamingInterpretationProvider, LLMPinging {
         )
     }
 
-    private func queryBody(_ text: String, context: String?) -> [String: Any] {
+    /// 对话请求体：systemInstruction 顶层；释义与追问只差两段文本
+    private func queryBody(system: String, user: String) -> [String: Any] {
         [
-            "systemInstruction": ["parts": [["text": config.systemPrompt]]],
-            "contents": [["role": "user",
-                          "parts": [["text": config.explanationStyle.userPrompt(term: text, context: context)]]]],
+            "systemInstruction": ["parts": [["text": system]]],
+            "contents": [["role": "user", "parts": [["text": user]]]],
             "generationConfig": ["temperature": 0.2, "maxOutputTokens": 512]
         ]
     }

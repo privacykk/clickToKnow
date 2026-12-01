@@ -55,6 +55,9 @@ final class AppConfig {
         static let outputLanguage = "outputLanguage"
         static let customPrompt = "customPrompt"
         static let streamsLLMResults = "streamsLLMResults"
+        static let showsFollowUpPrompt = "showsFollowUpPrompt"
+        static let pinsFollowUpPanel = "pinsFollowUpPanel"
+        static let followUpShortcuts = "followUpShortcuts"
         static let historyRetentionLimit = "historyRetentionLimit"
         static let reusesQueryHistory = "reusesQueryHistory"
     }
@@ -499,6 +502,69 @@ final class AppConfig {
             defaults.set(newValue, forKey: Key.streamsLLMResults)
             notifyLLMConfigChanged()
         }
+    }
+
+    // MARK: - 对选中内容提问
+
+    /// 追问快捷词上限（条数 / 文案字数 / 提示词字数）。按钮太多会把面板挤高，
+    /// 提示词过长会稀释问题的权重。
+    static let followUpShortcutsLimit = 8
+    static let followUpTitleLimit = 20
+    static let followUpPromptLimit = 300
+
+    /// 释义弹窗是否显示「提问」入口（默认关闭，保持升级前的体验不变）。
+    /// 纯 UI 开关：不改变释义内容，因此不进缓存键；也刻意不发 llmConfigChanged 广播——
+    /// 那会让 AppDelegate 清空缓存并关闭弹窗，对一个只影响按钮显隐的开关过重。
+    /// 弹窗在每次展示时按需读取，设置页切换后下一次查询即生效。
+    var showsFollowUpPrompt: Bool {
+        get { defaults.object(forKey: Key.showsFollowUpPrompt) as? Bool ?? false }
+        set {
+            guard newValue != showsFollowUpPrompt else { return }
+            defaults.set(newValue, forKey: Key.showsFollowUpPrompt)
+        }
+    }
+
+    /// 追问面板是否常驻（默认开启：问完点别处不消失，能一边读回答一边操作别的应用；
+    /// 关掉则恢复「点外部即关」的轻量行为）。
+    /// 常驻时连底下的释义弹窗一起按住——释义一关，追问面板会因为素材失效被连带关掉，
+    /// 只让面板忽略外部点击解决不了「点一下别处全没了」。
+    /// 同样是纯 UI 开关：不改变释义内容、不进缓存键、不发 llmConfigChanged 广播；
+    /// 面板与弹窗在判定时实时读取，设置页切完立即生效。
+    var pinsFollowUpPanel: Bool {
+        get { defaults.object(forKey: Key.pinsFollowUpPanel) as? Bool ?? true }
+        set {
+            guard newValue != pinsFollowUpPanel else { return }
+            defaults.set(newValue, forKey: Key.pinsFollowUpPanel)
+        }
+    }
+
+    /// 追问面板的快捷提示词列表（JSON 持久化）；未设置或数据损坏时回落默认四条。
+    /// 写入时去空白、丢弃文案或提示词为空的条目并截断到上限，读取侧再兜底一次防手改损坏。
+    var followUpShortcuts: [FollowUpShortcut] {
+        get {
+            guard let data = defaults.data(forKey: Key.followUpShortcuts),
+                  let decoded = try? JSONDecoder().decode([FollowUpShortcut].self, from: data) else {
+                return FollowUpShortcut.defaultShortcuts
+            }
+            return Self.normalizedShortcuts(decoded)
+        }
+        set {
+            defaults.set(try? JSONEncoder().encode(Self.normalizedShortcuts(newValue)), forKey: Key.followUpShortcuts)
+        }
+    }
+
+    /// 快捷词规范化：去空白、截断、去重 id、丢弃空条目、限制条数
+    static func normalizedShortcuts(_ items: [FollowUpShortcut]) -> [FollowUpShortcut] {
+        var seen = Set<UUID>()
+        var result: [FollowUpShortcut] = []
+        for item in items {
+            let title = String(item.title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(followUpTitleLimit))
+            let prompt = String(item.prompt.trimmingCharacters(in: .whitespacesAndNewlines).prefix(followUpPromptLimit))
+            guard !title.isEmpty, !prompt.isEmpty, seen.insert(item.id).inserted else { continue }
+            result.append(FollowUpShortcut(id: item.id, title: title, prompt: prompt))
+            guard result.count < followUpShortcutsLimit else { break }
+        }
+        return result
     }
 
     var localDictionaryOnly: Bool {

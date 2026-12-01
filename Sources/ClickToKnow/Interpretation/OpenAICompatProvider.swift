@@ -3,7 +3,7 @@ import Foundation
 /// OpenAI 兼容的 chat/completions 客户端。
 /// 通过 baseURL 可对接通义千问（DashScope 兼容模式）、DeepSeek、月之暗面、智谱、Ollama 等。
 /// 支持 SSE 流式输出：弹窗边收边渲染，消除长释义的数秒白屏。
-final class OpenAICompatProvider: StreamingInterpretationProvider, LLMPinging {
+final class OpenAICompatProvider: StreamingInterpretationProvider, StreamingFollowUpAsking, LLMPinging {
     typealias Config = LLMEndpointConfig
 
     private let config: Config
@@ -17,8 +17,63 @@ final class OpenAICompatProvider: StreamingInterpretationProvider, LLMPinging {
 
     /// 非流式整包路径：保留给不支持/关闭流式的场景（连接测试走 ping，不经过这里）
     func interpret(_ text: String, context: String?) async throws -> Interpretation {
-        let request = try makeChatRequest(text: text, context: context, stream: false)
+        let request = try makeChatRequest(
+            system: config.systemPrompt,
+            user: config.explanationStyle.userPrompt(term: text, context: context),
+            stream: false
+        )
+        return Self.makeResult(term: text, raw: try await fetchContent(request))
+    }
 
+    /// 流式路径：SSE 逐行解析 `data: {...}`，每个增量回调累积正文给 UI 渲染。
+    /// onDelta 在主 actor 调用；任务取消（关弹窗/新查询）时 URLSession 抛 CancellationError 断连。
+    func interpretStreaming(
+        _ text: String,
+        context: String?,
+        onDelta: @escaping @MainActor (String) -> Void
+    ) async throws -> Interpretation {
+        let request = try makeChatRequest(
+            system: config.systemPrompt,
+            user: config.explanationStyle.userPrompt(term: text, context: context),
+            stream: true
+        )
+        return Self.makeResult(term: text, raw: try await streamContent(request, onDelta: onDelta))
+    }
+
+    func ask(_ question: String, about text: String, context: String?) async throws -> Interpretation {
+        let request = try makeChatRequest(
+            system: config.followUpSystemPrompt,
+            user: FollowUpPrompt.userPrompt(question: question, about: text, context: context),
+            stream: false
+        )
+        return Self.makeResult(term: question, raw: try await fetchContent(request))
+    }
+
+    func askStreaming(
+        _ question: String,
+        about text: String,
+        context: String?,
+        onDelta: @escaping @MainActor (String) -> Void
+    ) async throws -> Interpretation {
+        let request = try makeChatRequest(
+            system: config.followUpSystemPrompt,
+            user: FollowUpPrompt.userPrompt(question: question, about: text, context: context),
+            stream: true
+        )
+        return Self.makeResult(term: question, raw: try await streamContent(request, onDelta: onDelta))
+    }
+
+    /// 统一收尾：清洗并封装为释义结果（流式/非流式、释义/追问共用）
+    private static func makeResult(term: String, raw: String) -> Interpretation {
+        Interpretation(
+            term: term,
+            content: LLMProviderSupport.stripCodeFence(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+            source: .llm
+        )
+    }
+
+    /// 非流式整包请求：发送 + 过错归类 + 解析出正文
+    private func fetchContent(_ request: URLRequest) async throws -> String {
         let data: Data
         let response: URLResponse
         do {
@@ -43,18 +98,13 @@ final class OpenAICompatProvider: StreamingInterpretationProvider, LLMPinging {
         guard let raw = decoded.choices.first?.message.content, !raw.isEmpty else {
             throw InterpretationError.badResponse
         }
-        return Self.makeResult(term: text, raw: raw)
+        return raw
     }
 
-    /// 流式路径：SSE 逐行解析 `data: {...}`，每个增量回调累积正文给 UI 渲染。
-    /// onDelta 在主 actor 调用；任务取消（关弹窗/新查询）时 URLSession 抛 CancellationError 断连。
-    func interpretStreaming(
-        _ text: String,
-        context: String?,
-        onDelta: @escaping @MainActor (String) -> Void
-    ) async throws -> Interpretation {
-        let request = try makeChatRequest(text: text, context: context, stream: true)
-
+    /// SSE 流式请求：返回累积正文（每个增量经 onDelta 回调一次）
+    private func streamContent(
+        _ request: URLRequest, onDelta: @escaping @MainActor (String) -> Void
+    ) async throws -> String {
         let bytes: URLSession.AsyncBytes
         let response: URLResponse
         do {
@@ -88,20 +138,12 @@ final class OpenAICompatProvider: StreamingInterpretationProvider, LLMPinging {
         guard !accumulated.isEmpty else {
             throw InterpretationError.badResponse
         }
-        return Self.makeResult(term: text, raw: accumulated)
+        return accumulated
     }
 
-    /// 统一收尾：清洗并封装为释义结果（流式/非流式共用）
-    private static func makeResult(term: String, raw: String) -> Interpretation {
-        Interpretation(
-            term: term,
-            content: LLMProviderSupport.stripCodeFence(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-            source: .llm
-        )
-    }
-
-    /// 构造 chat/completions 请求：Bearer 鉴权，system + user 两条消息，stream 按路径开关
-    private func makeChatRequest(text: String, context: String?, stream: Bool) throws -> URLRequest {
+    /// 构造 chat/completions 请求：Bearer 鉴权，system + user 两条消息，stream 按路径开关。
+    /// 释义与追问只差 system/user 两段文本，鉴权与消息结构完全一致。
+    private func makeChatRequest(system: String, user: String, stream: Bool) throws -> URLRequest {
         guard let url = chatCompletionsURL else {
             throw InterpretationError.badConfiguration
         }
@@ -115,8 +157,8 @@ final class OpenAICompatProvider: StreamingInterpretationProvider, LLMPinging {
             "temperature": 0.2,
             "stream": stream,
             "messages": [
-                ["role": "system", "content": config.systemPrompt],
-                ["role": "user", "content": config.explanationStyle.userPrompt(term: text, context: context)]
+                ["role": "system", "content": system],
+                ["role": "user", "content": user]
             ]
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: body)

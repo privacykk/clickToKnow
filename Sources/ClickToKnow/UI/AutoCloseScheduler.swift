@@ -38,6 +38,8 @@ final class AutoCloseScheduler {
     /// 鼠标当前是否停在弹窗上
     private(set) var isHovering = false
     private(set) var isPinned = false
+    /// 被伴随窗口「按住」：追问面板打开期间鼠标不在释义弹窗上，倒计时不能把释义连同追问一起关掉
+    private(set) var isHeld = false
     private var isActive = false
     /// 当前阅读时限；nil = 不限时（查询加载态：时间上限交给网络层，结果落地前不自动关闭）
     private(set) var duration: TimeInterval?
@@ -71,18 +73,26 @@ final class AutoCloseScheduler {
         arm()
     }
 
+    /// 伴随窗口打开/关闭：按住期间不排倒计时，松手后重新计时。与「钉住」不同，这是程序态，用户不可见
+    func setHeld(_ held: Bool) {
+        guard held != isHeld else { return }
+        isHeld = held
+        arm()
+    }
+
     /// 关闭弹窗时清理计时
     func invalidate() {
         isActive = false
         isHovering = false
         isPinned = false
+        isHeld = false
         timer.cancel()
     }
 
-    /// 排定倒计时；悬停期间一律不排——「悬停暂停」的全部实现就在这里
+    /// 排定倒计时；悬停、钉住或被伴随窗口按住期间一律不排——「悬停暂停」的全部实现就在这里
     private func arm() {
         timer.cancel()
-        guard isActive, !isHovering, !isPinned, let duration else { return }
+        guard isActive, !isHovering, !isPinned, !isHeld, let duration else { return }
         timer.schedule(after: duration) { [weak self] in
             self?.onFire?()
         }

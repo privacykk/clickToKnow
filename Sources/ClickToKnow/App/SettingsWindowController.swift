@@ -9,9 +9,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let statusModel: AppStatusModel
 
     /// 固定内容尺寸：窗口与 SwiftUI 宿主视图共用同一来源，避免两处硬编码漂移。
-    /// 高度取 600：macOS 26+ 的 TabView 会把页签条嵌在内容区顶部（约占 30pt），
-    /// 状态总览新增「一句话结论 + 直达按钮」后需要更多纵向空间，600 可一屏放完。
-    private static let contentSize = NSSize(width: 560, height: 600)
+    /// 高度取 660：macOS 26+ 的 TabView 会把页签条嵌在内容区顶部（约占 30pt），
+    /// 状态总览新增「一句话结论 + 直达按钮」后需要更多纵向空间；
+    /// 大模型页「释义偏好」加入「对选中内容提问」开关与快捷词行（开启时两行）后再加 60。
+    private static let contentSize = NSSize(width: 560, height: 660)
 
     init(statusModel: AppStatusModel) {
         self.statusModel = statusModel

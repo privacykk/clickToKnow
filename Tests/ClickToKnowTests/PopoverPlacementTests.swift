@@ -136,3 +136,52 @@ final class PopoverHeaderTests: XCTestCase {
         XCTAssertEqual(text.string, "逾期费用  ·  系统词典")
     }
 }
+
+/// 追问面板定位（纯函数）：贴在释义弹窗旁边且顶边对齐，
+/// 右侧放不下换左侧、两侧都放不下落到下方，任何情况都不得越出屏幕可视区。
+final class FollowUpPlacementTests: XCTestCase {
+    private let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
+    private let panel = NSSize(width: 480, height: 300)
+    /// 释义弹窗：靠左、居中偏上
+    private let popover = NSRect(x: 100, y: 500, width: 300, height: 60)
+
+    /// 默认放释义弹窗右侧，顶边对齐，留 12pt 间距
+    func testDefaultPlacesRightOfAnchorTopAligned() {
+        let origin = FollowUpPlacement.origin(size: panel, anchor: popover, screen: screen)
+        XCTAssertEqual(origin.x, popover.maxX + FollowUpPlacement.gap, accuracy: 0.01)
+        XCTAssertEqual(origin.y + panel.height, popover.maxY, accuracy: 0.01)
+    }
+
+    /// 右侧放不下（贴屏幕右缘）：翻到释义弹窗左侧，仍顶边对齐
+    func testFlipsToLeftWhenNoRoomOnRight() {
+        let anchor = NSRect(x: 1000, y: 500, width: 300, height: 60)
+        let origin = FollowUpPlacement.origin(size: panel, anchor: anchor, screen: screen)
+        XCTAssertEqual(origin.x, anchor.minX - FollowUpPlacement.gap - panel.width, accuracy: 0.01)
+        XCTAssertEqual(origin.y + panel.height, anchor.maxY, accuracy: 0.01)
+        XCTAssertLessThanOrEqual(origin.x + panel.width, screen.maxX)
+    }
+
+    /// 两侧都放不下（窄屏）：落到释义弹窗正下方，左边缘对齐
+    func testFallsBelowWhenNeitherSideFits() {
+        let narrowScreen = NSRect(x: 0, y: 0, width: 1000, height: 900)
+        let anchor = NSRect(x: 300, y: 600, width: 400, height: 60)
+        let origin = FollowUpPlacement.origin(size: panel, anchor: anchor, screen: narrowScreen)
+        XCTAssertEqual(origin.x, anchor.minX, accuracy: 0.01)
+        XCTAssertEqual(origin.y + panel.height, anchor.minY - FollowUpPlacement.gap, accuracy: 0.01)
+    }
+
+    /// 释义弹窗贴屏幕顶部：顶边对齐会把面板推出屏幕，必须压回留白位置
+    func testClampsToTopInset() {
+        let anchor = NSRect(x: 100, y: 840, width: 300, height: 60)
+        let origin = FollowUpPlacement.origin(size: panel, anchor: anchor, screen: screen)
+        XCTAssertEqual(origin.y + panel.height, screen.maxY - FollowUpPlacement.screenInset, accuracy: 0.01)
+    }
+
+    /// 落到下方但下方也没空间：底边压回屏幕内，而不是算出屏幕外的坐标
+    func testClampsToBottomInsetWhenFallingBelowHasNoRoom() {
+        let narrowScreen = NSRect(x: 0, y: 0, width: 1000, height: 900)
+        let anchor = NSRect(x: 300, y: 10, width: 400, height: 60)
+        let origin = FollowUpPlacement.origin(size: panel, anchor: anchor, screen: narrowScreen)
+        XCTAssertEqual(origin.y, screen.minY + FollowUpPlacement.screenInset, accuracy: 0.01)
+    }
+}

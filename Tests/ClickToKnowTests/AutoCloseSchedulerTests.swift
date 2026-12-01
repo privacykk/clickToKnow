@@ -134,4 +134,51 @@ final class AutoCloseSchedulerTests: XCTestCase {
         scheduler.hoverChanged(false)
         XCTAssertTrue(timer.scheduled.isEmpty)
     }
+
+    /// 追问面板打开期间（被伴随窗口按住）：鼠标不在释义弹窗上，倒计时不得把释义连同追问一起关掉；
+    /// 面板关闭后按最新时限重新计时。重复 setHeld(true) 不产生额外排定。
+    func test_holdPreventsArmingAndReleaseResumes() {
+        scheduler.restart(duration: 15)
+        scheduler.setHeld(true)
+        scheduler.setHeld(true) // 重复打开请求是幂等的
+        XCTAssertTrue(scheduler.isHeld)
+        XCTAssertTrue(timer.scheduled.isEmpty, "按住期间不应排定倒计时")
+
+        // 追问流式回答期间鼠标进出释义弹窗、释义内容也可能刷新：都不得恢复倒计时
+        scheduler.hoverChanged(true)
+        scheduler.hoverChanged(false)
+        scheduler.restart(duration: 25)
+        XCTAssertTrue(timer.scheduled.isEmpty, "按住中的内容更新不得恢复倒计时")
+
+        scheduler.setHeld(false)
+        XCTAssertFalse(scheduler.isHeld)
+        XCTAssertEqual(timer.scheduled.count, 1, "松手只应排一次")
+        XCTAssertEqual(timer.scheduled.first?.delay, 25, "沿用最新时限")
+        timer.fire()
+        XCTAssertTrue(fired)
+    }
+
+    /// 按住期间关闭弹窗：isHeld 必须随 invalidate 复位，否则下次展示的释义永远不会自动关闭
+    func test_invalidateResetsHold() {
+        scheduler.restart(duration: 15)
+        scheduler.setHeld(true)
+        scheduler.invalidate()
+        XCTAssertFalse(scheduler.isHeld)
+
+        scheduler.restart(duration: 15)
+        XCTAssertEqual(timer.scheduled.count, 1, "重新展示后倒计时应正常排定")
+    }
+
+    /// 悬停与按住叠加：鼠标同时停在释义弹窗上时，两者任一解除都不能单独恢复倒计时
+    func test_holdAndHoverReleaseIndependently() {
+        scheduler.restart(duration: 15)
+        scheduler.setHeld(true)
+        scheduler.hoverChanged(true)
+
+        scheduler.hoverChanged(false) // 鼠标移开，但追问面板还开着
+        XCTAssertTrue(timer.scheduled.isEmpty, "仍在按住，不得排定")
+
+        scheduler.setHeld(false) // 追问面板关闭
+        XCTAssertEqual(timer.scheduled.count, 1)
+    }
 }

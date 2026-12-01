@@ -12,6 +12,13 @@ struct LLMSettingsTabView: View {
     @State private var customPrompt = AppConfig.shared.customPrompt
     /// 自定义提示词编辑弹窗
     @State private var customPromptEditorPresented = false
+    /// 「对选中内容提问」开关（纯 UI 开关，不触发 LLM 配置广播）
+    @State private var showsFollowUp = AppConfig.shared.showsFollowUpPrompt
+    /// 追问面板常驻开关（同为纯 UI 开关，面板与释义弹窗在判定时实时读取）
+    @State private var pinsFollowUp = AppConfig.shared.pinsFollowUpPanel
+    /// 追问快捷提示词摘要（弹窗保存后从 AppConfig 重新拉取）
+    @State private var followUpShortcuts = AppConfig.shared.followUpShortcuts
+    @State private var followUpEditorPresented = false
     @EnvironmentObject private var statusModel: AppStatusModel
 
     /// 已配置的 API 列表（保存/删除/切换后从 AppConfig 重新拉取）
@@ -82,6 +89,28 @@ struct LLMSettingsTabView: View {
                         .neutralActionStyle()
                 }
                 .help("附加在所选模板之后的额外要求，不会替换模板。")
+                Toggle("允许对选中内容提问", isOn: $showsFollowUp)
+                    .onChange(of: showsFollowUp) { AppConfig.shared.showsFollowUpPrompt = $0 }
+                    .help("释义弹窗的动作条出现「提问」按钮，可对选中文本继续提问（需大模型可用，系统词典无法追问）。")
+                if showsFollowUp {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("追问快捷提示词")
+                            Text(followUpShortcutsSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        Spacer()
+                        Button("编辑…") { followUpEditorPresented = true }
+                            .neutralActionStyle()
+                    }
+                    .help("追问面板里的快捷按钮：点一下把提示词填入输入框。")
+                    Toggle("追问面板常驻", isOn: $pinsFollowUp)
+                        .onChange(of: pinsFollowUp) { AppConfig.shared.pinsFollowUpPanel = $0 }
+                        .help("打开后，问完不会因点击别处而消失：追问面板与释义弹窗都保持显示，直到点 × 或按 Esc。")
+                }
                 Toggle("流式显示释义", isOn: $streamsResults)
                     .onChange(of: streamsResults) { AppConfig.shared.streamsLLMResults = $0 }
                     .help("如果 API 端点或代理仅支持整包响应，可关闭此项。")
@@ -128,6 +157,16 @@ struct LLMSettingsTabView: View {
                     : "自定义提示词已更新，下次查询即生效。"
             }
         }
+        .sheet(isPresented: $followUpEditorPresented, onDismiss: {
+            followUpShortcuts = AppConfig.shared.followUpShortcuts
+        }) {
+            FollowUpShortcutsEditorSheet { emptied in
+                notice = emptied
+                    ? "已清空追问快捷提示词，面板只保留输入框。"
+                    : "追问快捷提示词已更新，下次打开提问面板即生效。"
+                noticeIsError = false
+            }
+        }
         .confirmationDialog(
             deletionTitle,
             isPresented: Binding(
@@ -149,6 +188,12 @@ struct LLMSettingsTabView: View {
     private var customPromptSummary: String {
         guard !customPrompt.isEmpty else { return "未设置（可选）" }
         return customPrompt.components(separatedBy: .newlines).first { !$0.isEmpty } ?? customPrompt
+    }
+
+    /// 追问快捷词行内摘要：按顺序列出按钮文案；一条都没有时给中性说明
+    private var followUpShortcutsSummary: String {
+        guard !followUpShortcuts.isEmpty else { return "未设置（面板只显示输入框）" }
+        return followUpShortcuts.map(\.title).joined(separator: " · ")
     }
 
     private var activeProfile: APIProfile? {
@@ -411,6 +456,7 @@ struct LLMSettingsTabView: View {
     /// 从 AppConfig 重新拉取列表（任何写操作后都走这里，避免内存与磁盘不一致）
     private func reload() {
         profiles = AppConfig.shared.apiProfiles
+        followUpShortcuts = AppConfig.shared.followUpShortcuts
     }
 
     /// 弹窗保存成功：刷新列表并给出结果提示

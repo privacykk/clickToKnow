@@ -43,17 +43,44 @@ if [ "$APPEND_TIMESTAMP" = "1" ]; then
     VERSION="$VERSION-$TIMESTAMP"
 fi
 # 本机固定签名身份（Scripts/make_signing_cert.sh 创建）：用它签名后 TCC 授权要求变成
-# 「bundle id + 证书叶子哈希」，覆盖安装不再失效；未显式指定签名身份时优先自动采用
+# 「bundle id + 证书叶子哈希」，覆盖安装不再失效；未显式指定签名身份时优先自动采用。
 LOCAL_SIGN_IDENTITY="ClickToKnow Local Signing"
+
+# 按名称取「有效代码签名身份」的 SHA-1：钥匙串里残留多张同名证书时（重复导入 .p12、
+# 旧证书没清理），codesign 按名字查找会报
+#   "ClickToKnow Local Signing: ambiguous (matches ... and ... in login.keychain-db)"
+# 并直接失败（打包在第 3 步中断，zip/DMG 都不会产出）。哈希能唯一定位到有效那张，
+# 且与按名签名指向同一张叶子证书，TCC 的 csreq 不变。
+sign_identity_hash() {
+    security find-identity -v -p codesigning 2>/dev/null \
+        | awk -v want="\"$1\"" 'index($0, want) { print $2; exit }'
+}
+
 SIGN_IDENTITY_WAS_SET="${SIGN_IDENTITY:-}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
-if [ -z "$SIGN_IDENTITY_WAS_SET" ] && security find-identity -v -p codesigning 2>/dev/null \
-        | grep -qF "$LOCAL_SIGN_IDENTITY"; then
+IS_LOCAL_SIGNING=0
+if [ -z "$SIGN_IDENTITY_WAS_SET" ]; then
     SIGN_IDENTITY="$LOCAL_SIGN_IDENTITY"
+fi
+if [ "$SIGN_IDENTITY" = "$LOCAL_SIGN_IDENTITY" ]; then
+    LOCAL_HASH="$(sign_identity_hash "$LOCAL_SIGN_IDENTITY")"
+    if [ -n "$LOCAL_HASH" ]; then
+        SIGN_IDENTITY="$LOCAL_HASH"
+        IS_LOCAL_SIGNING=1
+    elif [ -z "$SIGN_IDENTITY_WAS_SET" ]; then
+        # 未显式指定且本机没有可用固定身份 → 回退 ad-hoc（首次使用先跑 make_signing_cert.sh）
+        SIGN_IDENTITY="-"
+    fi
 fi
 NOTARIZE="${NOTARIZE:-0}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-notarytool}"
 DIST="dist"
+
+# 日志里显示可读的身份名，实际签名用上面的定位值（名字或哈希）
+SIGN_LABEL="$SIGN_IDENTITY"
+if [ "$IS_LOCAL_SIGNING" = "1" ]; then
+    SIGN_LABEL="$LOCAL_SIGN_IDENTITY ($SIGN_IDENTITY)"
+fi
 
 # 打包涉及签名/公证工具，优先使用完整 Xcode 工具链；
 # 本机 CommandLineTools 存在 SDK 版本错配问题时也能正常工作
@@ -124,9 +151,9 @@ if [ -f Packaging/AppIcon.icns ]; then
     cp Packaging/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 fi
 
-echo "==> 3/6 代码签名（identity: ${SIGN_IDENTITY}）"
+echo "==> 3/6 代码签名（identity: ${SIGN_LABEL}）"
 SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
-if [ "$SIGN_IDENTITY" != "-" ] && [ "$SIGN_IDENTITY" != "$LOCAL_SIGN_IDENTITY" ]; then
+if [ "$SIGN_IDENTITY" != "-" ] && [ "$IS_LOCAL_SIGNING" = "0" ]; then
     # 正式分发：hardened runtime + 安全时间戳（公证硬性要求）
     SIGN_ARGS+=(--options runtime --timestamp)
 fi
@@ -135,7 +162,7 @@ codesign --verify --verbose=2 "$APP"
 
 if [ "$NOTARIZE" = "1" ]; then
     [ "$SIGN_IDENTITY" != "-" ] || { echo "NOTARIZE=1 需要 Developer ID 签名身份" >&2; exit 1; }
-    echo "==> 3.5 公证（notarytool profile: $NOTARY_PROFILE）"
+    echo "==> 3.5 公证（notarytool profile: ${NOTARY_PROFILE}）"
     NOTARY_ZIP="$WORK_DIR/notary-upload.zip"
     ditto -c -k --keepParent "$APP" "$NOTARY_ZIP"
     xcrun notarytool submit "$NOTARY_ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
@@ -162,7 +189,7 @@ hdiutil create -volname "$APP_NAME" -srcfolder "$STAGING" -ov -format UDZO "$DMG
 rm -rf "$STAGING"
 hdiutil verify "$DMG" >/dev/null && echo "    DMG 校验通过"
 
-if [ "$SIGN_IDENTITY" != "-" ] && [ "$SIGN_IDENTITY" != "$LOCAL_SIGN_IDENTITY" ]; then
+if [ "$SIGN_IDENTITY" != "-" ] && [ "$IS_LOCAL_SIGNING" = "0" ]; then
     codesign --force --sign "$SIGN_IDENTITY" --timestamp "$DMG"
 fi
 if [ "$NOTARIZE" = "1" ]; then
@@ -182,9 +209,9 @@ if [ "$SIGN_IDENTITY" = "-" ]; then
       2) 覆盖安装后如显示辅助功能授权失效，在「状态总览」点「修复授权」。
       3) 大模型密钥可能需要重新授权。打开「设置 → 大模型」点「授权访问密钥」，一次授权全部配置恢复。
 EOF
-elif [ "$SIGN_IDENTITY" = "$LOCAL_SIGN_IDENTITY" ]; then
+elif [ "$IS_LOCAL_SIGNING" = "1" ]; then
     cat <<EOF
-    已使用本机固定签名身份「$SIGN_IDENTITY」：覆盖安装后辅助功能授权仍然有效。
+    已使用本机固定签名身份「${LOCAL_SIGN_IDENTITY}」：覆盖安装后辅助功能授权仍然有效。
     该证书只在本机受信任，分发给他人仍需「仍要打开」放行（或改用 Developer ID 公证分发）。
 EOF
 fi

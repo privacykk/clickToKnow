@@ -57,6 +57,11 @@ struct LLMEndpointConfig {
     var systemPrompt: String {
         explanationStyle.systemPrompt(outputLanguage: outputLanguage, customPrompt: customPrompt)
     }
+
+    /// 追问请求的系统提示词：不套用释义模板的字段格式，只沿用输出语言与自定义要求两条约束
+    var followUpSystemPrompt: String {
+        FollowUpPrompt.systemPrompt(outputLanguage: outputLanguage, customPrompt: customPrompt)
+    }
 }
 
 /// 连接测试的最小能力抽象：LLMConnectionTester 面向它编程，不感知具体协议

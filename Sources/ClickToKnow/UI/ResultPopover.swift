@@ -29,6 +29,8 @@ final class ResultPopover: NSObject {
     private let pinButton = NSButton(title: "钉住", target: nil, action: nil)
     private let favoriteButton = NSButton(title: "收藏", target: nil, action: nil)
     private let retryButton = NSButton(title: "重试", target: nil, action: nil)
+    /// 「提问」：对当前释义的选中文本追问，打开伴随的 FollowUpPanel（开关关闭或走词典时隐藏）
+    private let askButton = NSButton(title: "提问", target: nil, action: nil)
     private let closeButton = NSButton(title: "关闭", target: nil, action: nil)
     private let speech = AVSpeechSynthesizer()
     private var result: Interpretation?
@@ -51,6 +53,19 @@ final class ResultPopover: NSObject {
 
     /// 弹窗关闭时回调（点击外部 / 超时 / Esc）：AppDelegate 借此取消仍在进行的 LLM 请求，避免白烧 token
     var onClose: (() -> Void)?
+
+    /// 「提问」按钮点击：AppDelegate 负责装配追问输入并打开 FollowUpPanel
+    var onAsk: (() -> Void)?
+    /// 伴随窗口（追问面板）的 windowNumber：点它不算「点击外部」，Esc 也由它优先处理
+    var companionWindowNumbers: () -> [Int] = { [] }
+    var escapeHandledByCompanion: () -> Bool = { false }
+    /// 追问面板「常驻」期间：点外部不关本弹窗。释义一关，追问面板的素材随之失效会被
+    /// 连带关闭，所以只让追问面板忽略外部点击解决不了「点一下别处全没了」。
+    var companionHoldsOpen: () -> Bool = { false }
+    /// 释义内容区在屏幕上的位置：追问面板据此贴在旁边
+    var frame: NSRect { panel.frame }
+    var isVisible: Bool { panel.isVisible }
+    var windowNumber: Int { panel.windowNumber }
 
     // 尺寸约束：内容超出最大高度转为滚动
     private static let maxWidth: CGFloat = 560
@@ -158,7 +173,8 @@ final class ResultPopover: NSObject {
     /// 流式增量请走 `updateContent`，否则每帧重装监视器与重排倒计时会把悬停暂停覆盖掉。
     func show(
         _ attributed: NSAttributedString, at mouse: NSPoint, autoCloseAfter: TimeInterval? = 15,
-        result: Interpretation? = nil, retry: (() -> Void)? = nil, toggleFavorite: (() -> Bool?)? = nil
+        result: Interpretation? = nil, retry: (() -> Void)? = nil, toggleFavorite: (() -> Bool?)? = nil,
+        askEnabled: Bool = false
     ) {
         self.result = result
         self.retry = retry
@@ -170,6 +186,8 @@ final class ResultPopover: NSObject {
         retryButton.isHidden = retry == nil
         favoriteButton.isHidden = toggleFavorite == nil
         styleAction(favoriteButton, symbol: "star", title: "收藏")
+        // 提问入口：设置开关 + 本次查询走 LLM 才显示；加载态/失败提示没有释义可追问
+        askButton.isHidden = !askEnabled || result == nil
         // 词条标题行：有结果才显示（查询中/失败提示没有可展示的词条）
         if let result {
             headerLabel.attributedStringValue = PopoverHeader.attributed(term: result.term, source: result.source)
@@ -197,6 +215,14 @@ final class ResultPopover: NSObject {
     func resetPlacement() {
         pinnedTopLeft = nil
     }
+
+    /// 伴随窗口打开/关闭期间按住自动关闭：追问面板打开时鼠标不在本弹窗上，
+    /// 不按住的话阅读倒计时会把释义连同追问一起关掉。松手后重新计时，钉住态不受影响。
+    func holdOpen(_ hold: Bool) {
+        autoClose.setHeld(hold)
+    }
+
+    @objc private func askFollowUp() { onAsk?() }
 
     /// 仅更新内容：沿用首次展示的锚点重排尺寸，不碰监视器、不重排倒计时。
     /// 增量可能非常密集（每个 SSE delta 一次），这里刻意保持最小动作。
@@ -330,7 +356,7 @@ final class ResultPopover: NSObject {
         let actions: [(NSButton, Selector)] = [
             (copyButton, #selector(copyResult)), (speakButton, #selector(speakTerm)),
             (pinButton, #selector(togglePin)), (favoriteButton, #selector(favoriteResult)),
-            (retryButton, #selector(retryQuery)),
+            (askButton, #selector(askFollowUp)), (retryButton, #selector(retryQuery)),
             (closeButton, #selector(closeFromButton))
         ]
         for (button, action) in actions {
@@ -347,6 +373,8 @@ final class ResultPopover: NSObject {
         styleAction(speakButton, symbol: "speaker.wave.2", title: "发音")
         styleAction(pinButton, symbol: "pin", title: "钉住")
         styleAction(favoriteButton, symbol: "star", title: "收藏")
+        styleAction(askButton, symbol: "bubble.left.and.text.bubble.right", title: "提问")
+        askButton.toolTip = "对选中的内容继续提问"
         styleAction(retryButton, symbol: "arrow.clockwise", title: "重试")
         styleAction(closeButton, symbol: "xmark", title: "")
         closeButton.toolTip = "关闭"
@@ -412,6 +440,8 @@ final class ResultPopover: NSObject {
         removeKeyMonitor()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, event.keyCode == 53 else { return event } // 53 = Esc
+            // 追问面板可见时由它消费 Esc（只关追问，释义保留），这里不抢
+            if self.escapeHandledByCompanion() { return event }
             self.close()
             return nil
         }
@@ -443,16 +473,17 @@ final class ResultPopover: NSObject {
         NSScreen.screens.first { NSMouseInRect(point, $0.frame, false) } ?? NSScreen.main
     }
 
-    /// 点击弹窗外任意位置即关闭（全局监视；点击弹窗自身不触发）
+    /// 点击弹窗外任意位置即关闭（全局监视；点击弹窗自身与伴随的追问面板不触发）。
+    /// 钉住态（pin）与「追问面板常驻」两种情况下都不关闭。
     private func addDismissMonitor() {
         removeDismissMonitor()
         dismissMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown]
         ) { [weak self] _ in
-            guard let self, !self.autoClose.isPinned else { return }
+            guard let self, !self.autoClose.isPinned, !self.companionHoldsOpen() else { return }
             let loc = NSEvent.mouseLocation
             let hit = NSWindow.windowNumber(at: loc, belowWindowWithWindowNumber: 0)
-            if hit != self.panel.windowNumber {
+            if hit != self.panel.windowNumber, !self.companionWindowNumbers().contains(hit) {
                 self.close()
             }
         }
