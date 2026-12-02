@@ -36,6 +36,12 @@ enum SecretBundleCodec {
 /// 系统授权弹窗按条目弹出，「始终允许」只对当前条目生效——旧版按 profile 分条目存储时，
 /// 重装后 N 个配置要挨个授权 N 次；聚合后授权一次即对全部配置生效。
 /// 升级前的独立条目在首次显式授权 / 写入时一次性收编进聚合条目并删除。
+///
+/// 覆盖安装后仍需重新授权一次，属系统机制而非缺陷：条目 ACL 除了「受信任应用」还有一层
+/// 「分区列表」，自签名证书没有 Team ID，securityd 把调用者分区记为二进制 cdhash，重新打包即变。
+/// 「始终允许」会把当前 cdhash 追加进条目；`SecItemUpdate` 不改分区、非创建者连删除都被拒
+/// （errSecInvalidOwnerEdit），Data Protection 钥匙串又要求 Apple 签发证书的 entitlement，
+/// 因此程序无法代为免除，只能引导用户授权（见 `AppStatusModel.authorizeAPIKeys`）。
 enum KeychainSecretStore {
     static let service = "ClickToKnow"
     /// 聚合条目的 account（不对外作为 SecretStoring 的 account 使用）

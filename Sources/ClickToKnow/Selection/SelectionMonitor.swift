@@ -19,6 +19,65 @@ enum SelectionFailure {
     case clipboardChangedExternally
 }
 
+extension SelectionFailure {
+    /// 面向用户的弹窗提示（Markdown）。文案与分类同处一个文件：改分类时顺手改提示，不再散落在 AppDelegate。
+    /// 辅助功能权限的「授权已失效」变体见 `accessibilityInvalidatedMessage`。
+    var localizedMessage: String {
+        switch self {
+        case .noAccessibilityPermission:
+            """
+            **未获得辅助功能权限**
+
+            抓取选词需要模拟 ⌘C。请到 系统设置 → 隐私与安全 → 辅助功能 勾选 ClickToKnow（菜单栏「辅助功能权限」条目可直达）。
+            若列表里已经勾选却仍不可用（覆盖安装后常见），打开「设置 → 状态总览」点「修复授权」重建授权记录。
+            """
+        case .secureInputActive:
+            """
+            **已跳过本次查询**
+
+            系统正处于安全输入状态（如密码框），为保护隐私不抓取选词。
+            """
+        case .blacklistedApp:
+            """
+            **已跳过本次查询**
+
+            当前应用在黑名单中，选中文本不会被抓取。可在「设置 → 隐私」管理自定义条目。
+            """
+        case .emptySelection:
+            "**未抓取到文本**：请先选中一段文字再按快捷键。"
+        case .timeout:
+            """
+            **抓取超时**
+
+            当前应用复制响应较慢，或禁止复制（部分 PDF / 密码管理器）。
+            """
+        case .targetChanged:
+            """
+            **已跳过本次查询**
+
+            等待取词期间前台应用已切换。为避免复制到其他应用的内容，本次抓取已取消；请重新选中文字后再按快捷键。
+            """
+        case .clipboardChangedExternally:
+            """
+            **已取消本次取词**
+
+            等待取词期间你复制了新的内容。为免把这份内容误当作选词发出去，本次取词已取消，剪贴板保持你的最新内容。
+            """
+        }
+    }
+
+    /// 辅助功能授权已失效（覆盖安装改变了应用签名）时的专门提示：
+    /// 系统设置里旧条目还在但已失效，给出针对性的修复路径，
+    /// 否则用户盯着一个「已勾选」的开关无从下手。是否失效由状态模型判定（AppDelegate 负责）。
+    static let accessibilityInvalidatedMessage = """
+    **辅助功能授权已失效**
+
+    系统设置里仍列着 ClickToKnow，但覆盖安装改变了应用签名，旧授权不再匹配当前程序。
+    打开「设置 → 状态总览」点「修复授权」（菜单栏的「辅助功能权限」条目也可直接修复）会重建授权记录；
+    若仍不生效，请在列表中先关闭再打开开关，或移除条目后重新添加。
+    """
+}
+
 /// 监听全局快捷键，抓取前台应用当前选中的文本。
 /// 主路径：AX 直读（不碰剪贴板，顺带选区矩形与前后文）；
 /// 兜底：保存剪贴板快照 → 模拟 ⌘C → 轮询 changeCount → 读剪贴板 → 条件恢复。

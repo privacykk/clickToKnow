@@ -5,36 +5,25 @@ import XCTest
 /// 多配置存储：增删改、生效项回退、单配置时代迁移。
 /// 每个用例用独立 UserDefaults suite 隔离，不碰真实配置。
 final class AppConfigProfilesTests: XCTestCase {
-    private var suiteName: String!
-    private var defaults: UserDefaults!
+    private var suite: TestHelpers.IsolatedDefaults!
+    private var defaults: UserDefaults { suite.defaults }
     private var secrets: TestHelpers.InMemorySecretStore!
     private var config: AppConfig!
 
     override func setUp() {
         super.setUp()
-        suiteName = "ctk-test-\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suiteName)
+        suite = TestHelpers.makeIsolatedSuite(prefix: "ctk-test")
         secrets = TestHelpers.InMemorySecretStore()
-        config = AppConfig(defaults: defaults, secrets: secrets)
+        config = TestHelpers.makeConfig(defaults: defaults, secrets: secrets)
     }
 
     override func tearDown() {
-        defaults.removePersistentDomain(forName: suiteName)
+        suite.cleanUp()
         super.tearDown()
     }
 
-    /// 构造测试 profile（默认 DeepSeek 配置）
-    private func makeProfile(
-        id: UUID = UUID(),
-        apiProtocol: APIProtocol = .openAICompatible,
-        baseURL: String = "https://api.deepseek.com",
-        model: String = "deepseek-chat"
-    ) -> APIProfile {
-        APIProfile(id: id, apiProtocol: apiProtocol, baseURL: baseURL, model: model)
-    }
-
     func testUpsertAppendsThenUpdatesInPlace() {
-        let profile = makeProfile()
+        let profile = TestHelpers.makeProfile()
         config.upsertProfile(profile)
         XCTAssertEqual(config.apiProfiles, [profile])
 
@@ -45,8 +34,8 @@ final class AppConfigProfilesTests: XCTestCase {
     }
 
     func testActiveProfileFallsBackToFirstWhenIDMissing() {
-        let first = makeProfile(model: "m1")
-        let second = makeProfile(model: "m2")
+        let first = TestHelpers.makeProfile(model: "m1")
+        let second = TestHelpers.makeProfile(model: "m2")
         config.upsertProfile(first)
         config.upsertProfile(second)
 
@@ -58,8 +47,8 @@ final class AppConfigProfilesTests: XCTestCase {
     }
 
     func testDeleteProfileReassignsActiveAndRemovesKey() {
-        let first = makeProfile(model: "m1")
-        let second = makeProfile(model: "m2")
+        let first = TestHelpers.makeProfile(model: "m1")
+        let second = TestHelpers.makeProfile(model: "m2")
         config.upsertProfile(first)
         config.upsertProfile(second)
         config.activeProfileID = first.id
@@ -70,7 +59,7 @@ final class AppConfigProfilesTests: XCTestCase {
     }
 
     func testEffectiveViewReadsFromActiveProfile() {
-        let profile = makeProfile(
+        let profile = TestHelpers.makeProfile(
             apiProtocol: .anthropic, baseURL: "https://api.anthropic.com", model: "claude-haiku-4-5"
         )
         config.upsertProfile(profile)
@@ -102,7 +91,7 @@ final class AppConfigProfilesTests: XCTestCase {
 
     /// 迁移幂等：已有配置列表时不再触发单配置迁移
     func testMigrationIsIdempotentWhenProfilesExist() {
-        let existing = makeProfile(model: "existing")
+        let existing = TestHelpers.makeProfile(model: "existing")
         config.upsertProfile(existing)
         defaults.set("https://legacy.example.com", forKey: "baseURL")
 
@@ -117,5 +106,63 @@ final class AppConfigProfilesTests: XCTestCase {
         config.migrateLegacyConfigIfNeeded()
         XCTAssertTrue(config.apiProfiles.isEmpty)
         XCTAssertNil(config.activeProfileID)
+    }
+
+    // MARK: - 设置页快照
+
+    /// 快照一次读出：行状态 / 密钥来源 / 生效标记与逐项读取一致，且生效项回退规则相同
+    func testProfileSnapshotMatchesPerProfileReads() throws {
+        try XCTSkipUnless(
+            (ProcessInfo.processInfo.environment["CLICKTOKNOW_API_KEY"] ?? "").isEmpty,
+            "环境变量提供全局密钥时来源判定不同"
+        )
+        let first = TestHelpers.makeProfile(model: "m1")
+        let second = TestHelpers.makeProfile(model: "m2")
+        config.upsertProfile(first)
+        config.upsertProfile(second)
+        config.activeProfileID = second.id
+        XCTAssertTrue(config.setAPIKey("sk-second", for: second))
+
+        let snapshot = config.profileSnapshot()
+
+        XCTAssertEqual(snapshot.activeProfile, second)
+        XCTAssertEqual(snapshot.rows.map(\.profile), [first, second])
+        XCTAssertEqual(snapshot.rows.map(\.isActive), [false, true])
+        XCTAssertEqual(snapshot.rows.map(\.status), [first, second].map { config.llmStatus(for: $0) })
+        XCTAssertEqual(snapshot.rows.map(\.keySource), [first, second].map { config.storedKeySource(for: $0) })
+        XCTAssertEqual(snapshot.rows.map(\.keyMask), [nil, AppConfig.mask("sk-second")])
+        XCTAssertEqual(snapshot.rows.map(\.hasStoredKey), [false, true])
+        XCTAssertEqual(snapshot.llmStatus, config.llmStatus)
+        XCTAssertEqual(snapshot.keySource, config.apiKeySource)
+        XCTAssertEqual(snapshot.maskedKey, config.maskedAPIKey)
+        XCTAssertTrue(snapshot.authorizationPending.isEmpty)
+    }
+
+    /// 没有任何配置时快照为空列表、未配置态，不抛错
+    func testProfileSnapshotIsEmptyWhenNoProfiles() {
+        let snapshot = config.profileSnapshot()
+        XCTAssertNil(snapshot.activeProfile)
+        XCTAssertTrue(snapshot.rows.isEmpty)
+        XCTAssertEqual(snapshot.llmStatus, .notConfigured)
+        XCTAssertEqual(snapshot.keySource, .none)
+        XCTAssertNil(snapshot.maskedKey)
+    }
+
+    /// 被锁住的密钥进入快照后出现在待授权列表（环境变量提供密钥时除外）
+    func testProfileSnapshotListsLockedKeysAsPendingAuthorization() throws {
+        try XCTSkipUnless(
+            (ProcessInfo.processInfo.environment["CLICKTOKNOW_API_KEY"] ?? "").isEmpty,
+            "环境变量提供全局密钥时无需授权"
+        )
+        let profile = config.upsertProfile(TestHelpers.makeProfile())
+        let account = AppConfig.keychainAccount(for: profile.id)
+        secrets.storage[account] = "sk-locked"
+        secrets.lockedAccounts = [account]
+
+        let snapshot = config.profileSnapshot()
+
+        XCTAssertEqual(snapshot.authorizationPending.map(\.profile), [profile])
+        XCTAssertEqual(snapshot.rows.first?.status, .missingKey)
+        XCTAssertNil(snapshot.rows.first?.keyMask, "锁定态不得回显掩码")
     }
 }

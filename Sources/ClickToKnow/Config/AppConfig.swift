@@ -12,8 +12,6 @@ final class AppConfig {
     /// AppStatusModel 监听后立即刷新，保证「大模型」与「状态总览」两页永远同一口径
     static let llmConfigChangedNotification = Notification.Name("ctkLLMConfigChanged")
     static let privacyChangedNotification = Notification.Name("ctkPrivacyChanged")
-    /// 历史保留条数变更：历史库据此裁剪并刷新占用展示
-    static let historyRetentionChangedNotification = Notification.Name("ctkHistoryRetentionChanged")
 
     private let defaults: UserDefaults
     /// 密钥存储（生产 = 钥匙串）；单测注入可失败实现以覆盖回退与隔离路径
@@ -316,14 +314,8 @@ final class AppConfig {
         return storedKeySource(for: profile)
     }
 
-    /// LLM 是否可用：Base URL 与 Model 必填；密钥非空即可用，
-    /// 密钥为空时仅当 Base URL 命中「密钥可选」预设（如 Ollama 本地）才视为可用，
-    /// 否则静默回落系统词典会让「Ollama 免密钥」名存实亡。
-    var hasLLMConfig: Bool {
-        Self.llmStatus(baseURL: baseURL, apiKey: apiKey, model: model) == .ready
-    }
-
-    /// 生效配置的细分可用性（状态总览与「大模型」页共用，保证两页口径一致）
+    /// 生效配置的细分可用性（状态总览与「大模型」页共用，保证两页口径一致）。
+    /// LLM 是否可用的唯一判定口径就是这里的 `.ready`，不要再派生布尔别名。
     var llmStatus: LLMStatus {
         guard let profile = activeProfile else { return .notConfigured }
         return Self.llmStatus(baseURL: profile.baseURL, apiKey: apiKey, model: profile.model)
@@ -350,6 +342,86 @@ final class AppConfig {
     /// 纯函数版判定，供单元测试（apiKey 读取链涉及环境变量/钥匙串，不便于测试隔离）
     static func isLLMReady(baseURL: String, apiKey: String, model: String) -> Bool {
         llmStatus(baseURL: baseURL, apiKey: apiKey, model: model) == .ready
+    }
+
+    // MARK: - 设置页快照
+
+    /// 「大模型」设置页一次读取的配置视图。
+    /// 列表每行都要查密钥来源与可用性，若逐行调用 apiProfiles / storedKeySource，
+    /// 一次渲染就是 3N+ 次 JSON 解码与钥匙串读取；这里只解码一次、每行算一次，
+    /// SwiftUI body 里不得再做全量派生。
+    struct ProfileSnapshot {
+        /// 列表单行的派生信息：状态与密钥都已算好，渲染时不再触达 AppConfig
+        struct Row {
+            let profile: APIProfile
+            /// 是否当前生效
+            let isActive: Bool
+            /// 该配置的可用性（判定规则与生效配置一致）
+            let status: AppConfig.LLMStatus
+            /// 该配置的已存密钥来源（不含环境变量）
+            let keySource: AppConfig.APIKeySource
+            /// 已存密钥掩码；nil = 没有密钥
+            let keyMask: String?
+            /// 是否已有可用密钥（已存，或环境变量对所有配置生效）
+            let hasStoredKey: Bool
+        }
+
+        /// 当前生效配置；nil = 没有任何配置
+        let activeProfile: APIProfile?
+        /// 已配置列表（含每行派生信息），顺序与持久化一致
+        let rows: [Row]
+        /// 生效配置的可用性
+        let llmStatus: AppConfig.LLMStatus
+        /// 生效配置的密钥来源
+        let keySource: AppConfig.APIKeySource
+        /// 生效配置的掩码密钥；nil = 没有密钥
+        let maskedKey: String?
+        /// 密钥由环境变量 / .env 提供（对所有配置优先生效，此时无需授权）
+        let apiKeyFromEnvironment: Bool
+
+        /// 需要用户重新授权钥匙串的配置（环境变量提供密钥时无需授权）
+        var authorizationPending: [Row] {
+            guard !apiKeyFromEnvironment else { return [] }
+            return rows.filter { $0.keySource == .keychainNeedsAuthorization }
+        }
+    }
+
+    /// 一次读出生效配置、配置列表及各行的密钥来源 / 可用性（apiProfiles 只解码一次）
+    func profileSnapshot() -> ProfileSnapshot {
+        let profiles = apiProfiles
+        let selectedID = activeProfileID
+        let active = profiles.first(where: { $0.id == selectedID }) ?? profiles.first
+        let fromEnvironment = apiKeyFromEnvironment
+        // 与 effectiveAPIKey(for:) 同一优先级：环境变量对所有配置优先生效
+        let environmentKey = fromEnvironment
+            ? (ProcessInfo.processInfo.environment["CLICKTOKNOW_API_KEY"] ?? "")
+            : nil
+
+        let rows = profiles.map { profile -> ProfileSnapshot.Row in
+            let credential = storedCredential(for: profile)
+            let key = environmentKey ?? credential.key
+            return ProfileSnapshot.Row(
+                profile: profile,
+                isActive: profile.id == active?.id,
+                status: Self.llmStatus(baseURL: profile.baseURL, apiKey: key, model: profile.model),
+                keySource: credential.source,
+                keyMask: credential.key.isEmpty ? nil : Self.mask(credential.key),
+                hasStoredKey: !credential.key.isEmpty || fromEnvironment
+            )
+        }
+
+        let activeCredential = active.map { storedCredential(for: $0) }
+        let activeKey = environmentKey ?? activeCredential?.key ?? ""
+        return ProfileSnapshot(
+            activeProfile: active,
+            rows: rows,
+            llmStatus: Self.llmStatus(
+                baseURL: active?.baseURL ?? "", apiKey: activeKey, model: active?.model ?? ""
+            ),
+            keySource: fromEnvironment ? .environment : (activeCredential?.source ?? .none),
+            maskedKey: activeKey.isEmpty ? nil : Self.mask(activeKey),
+            apiKeyFromEnvironment: fromEnvironment
+        )
     }
 
     /// 生效配置的掩码密钥（前4后4，如 sk-a••••3456）；未配置密钥时为 nil。UI/日志一律不回显完整密钥。
@@ -459,7 +531,7 @@ final class AppConfig {
         if let profile = activeProfile { assignLegacyKeyOwnerIfNeeded(to: profile.id) }
     }
 
-    // MARK: - 应用黑名单
+    // MARK: - 释义偏好（模板 / 语言 / 自定义提示词 / 流式）
 
     var explanationStyle: ExplanationStyle {
         get { defaults.string(forKey: Key.explanationStyle).flatMap(ExplanationStyle.init(rawValue:)) ?? .technical }
@@ -567,6 +639,8 @@ final class AppConfig {
         return result
     }
 
+    // MARK: - 隐私与历史
+
     var localDictionaryOnly: Bool {
         get { defaults.bool(forKey: Key.localDictionaryOnly) }
         set { setPrivacyFlag(newValue, forKey: Key.localDictionaryOnly, previous: localDictionaryOnly) }
@@ -577,7 +651,8 @@ final class AppConfig {
         set { setPrivacyFlag(newValue, forKey: Key.sendsQueryContext, previous: sendsQueryContext) }
     }
 
-    /// 历史保留条数（默认 500；只接受 HistoryRetention 档位，损坏值回落到默认档）
+    /// 历史保留条数（默认 500；只接受 HistoryRetention 档位，损坏值回落到默认档）。
+    /// 裁剪由设置页在写入后自行调用 HistoryStore.applyRetentionLimit 完成，无需广播。
     var historyRetentionLimit: Int {
         get {
             guard let stored = defaults.object(forKey: Key.historyRetentionLimit) as? Int else {
@@ -589,7 +664,6 @@ final class AppConfig {
             let clamped = HistoryRetention.clamped(newValue)
             guard clamped != historyRetentionLimit else { return }
             defaults.set(clamped, forKey: Key.historyRetentionLimit)
-            NotificationCenter.default.post(name: Self.historyRetentionChangedNotification, object: self)
         }
     }
 
@@ -609,6 +683,8 @@ final class AppConfig {
         defaults.set(value, forKey: key)
         NotificationCenter.default.post(name: Self.privacyChangedNotification, object: self)
     }
+
+    // MARK: - 应用黑名单
 
     /// 内置黑名单：密码/密钥管理类应用永不抓取，选中文本不离开本机、也不进剪贴板
     static let builtInBlacklistedBundleIDs: Set<String> = [

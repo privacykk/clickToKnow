@@ -9,7 +9,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 对选中内容提问的伴随面板（释义弹窗「提问」按钮打开；懒创建复用）
     private var followUpPanel: FollowUpPanel?
     /// 当前释义可供追问的素材：选中文本、上下文与查询时的配置快照。
-    /// 只在本次查询真正走 LLM 时非 nil（系统词典回答不了问题），释义关闭/新查询即清空。
+    /// 只在本次查询真正走 LLM 时非 nil（系统词典回答不了问题）；释义弹窗关闭不清空——
+    /// 追问面板是一场独立对话，素材保留到面板关闭或新查询 / 配置变更。
     private var pendingFollowUp: (text: String, context: String?, snapshot: QuerySnapshot)?
     /// 应用状态聚合模型（状态页数据源）
     private let statusModel = AppStatusModel()
@@ -20,6 +21,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var privacyObserver: NSObjectProtocol?
     /// 历史记录删除 / 清空 / 裁剪监听（淘汰对应内存缓存，关闭正在展示的历史复用结果）
     private var historyRemovalObserver: NSObjectProtocol?
+    /// 本次运行是否已自动修复过失效的辅助功能授权：只做一次，后续交给状态页 / 菜单栏手动触发
+    private var didAutoRepairAccessibility = false
     /// 当前弹窗内容来自哪条历史记录（该记录被删除时要立刻关闭，不能继续展示已删除的释义）
     private var currentReuseSourceID: HistoryEntry.ID?
 
@@ -54,11 +57,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         observeHistoryRemovals()
         // 启动即展示主界面：用户打开应用立刻看到配置与状态，而不是只有一枚菜单栏图标
         statusBarController?.openSettings()
-        Log.app.info("LLM 配置：\(AppConfig.shared.hasLLMConfig ? "已就绪" : "未配置（回落到系统词典）")")
+        Log.app.info("LLM 配置：\(AppConfig.shared.llmStatus == .ready ? "已就绪" : "未配置（回落到系统词典）")")
     }
 
-    /// 退出前把后台排队中的历史记录写完（写入是异步合并的，不 flush 会丢掉最后几条）
+    /// 退出前移除全部通知观察者，并把后台排队中的历史记录写完（写入是异步合并的，不 flush 会丢掉最后几条）
     func applicationWillTerminate(_ notification: Notification) {
+        if let hotKeyObserver { NotificationCenter.default.removeObserver(hotKeyObserver) }
+        if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
         if let privacyObserver { NotificationCenter.default.removeObserver(privacyObserver) }
         if let historyRemovalObserver { NotificationCenter.default.removeObserver(historyRemovalObserver) }
         HistoryStore.shared.flush()
@@ -90,10 +95,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         )
         selectionMonitor?.start()
-        // 弹窗关闭（点击外部 / 超时 / Esc）即让在途查询整体失效：
-        // 只 cancel 不换代的话，词典路径（Task.detached 不受取消影响）仍会把释义重新弹出来
+        // 释义弹窗自行关闭（× / Esc / 超时）只让释义查询失效：追问面板是一段独立对话，
+        // 不跟着一起关（素材由追问面板自己持有）；「常驻」时本来就两端都不关。
         popover?.onClose = { [weak self] in
-            self?.invalidateCurrentQuery()
+            self?.invalidateDefinitionQuery()
         }
         // 「提问」：对当前释义的选中文本继续追问，打开伴随面板
         popover?.onAsk = { [weak self] in
@@ -121,13 +126,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 让当前查询会话失效并断连：此后任何增量、成功、失败结果都不会落到 UI 或写历史。
     /// 关闭弹窗、暂停取词、新查询、展示取词失败提示都应走这里。
+    /// 追问面板建立在同一份选中素材上，也必须一起关闭（新查询 / 暂停 / 配置变更）。
     private func invalidateCurrentQuery() {
+        invalidateDefinitionQuery()
+        followUpPanel?.close()
+        pendingFollowUp = nil
+    }
+
+    /// 只让「释义查询」失效：释义弹窗自行关闭时用。
+    /// 追问面板是多轮对话，已持有自己的 Input（选中文本 / 上下文 / Provider），
+    /// 释义关掉后仍可继续问；pendingFollowUp 也保留到追问面板关闭或新查询为止。
+    private func invalidateDefinitionQuery() {
         currentRequest?.cancel()
         currentRequest = nil
         currentReuseSourceID = nil
-        // 释义已失效：建立在它之上的追问面板一并关闭，素材清空
-        followUpPanel?.close()
-        pendingFollowUp = nil
         querySession.invalidate()
     }
 
@@ -177,65 +189,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 抓取失败的可见反馈：按原因给出可操作的提示（此前只写 NSLog，用户按了没反应）
+    /// 抓取失败的可见反馈：文案由 SelectionFailure 自带，这里只负责失效旧会话、刷新状态与展示
     private func handleSelectionFailure(_ failure: SelectionFailure, at location: NSPoint) {
         // 新一次取词已失败：让上一次查询失效，否则旧响应返回后会把这条提示覆盖成释义
         invalidateCurrentQuery()
         popover?.resetPlacement() // 提示贴新选区，不继承上一次拖动后的位置
-        let message: String
-        switch failure {
-        case .noAccessibilityPermission:
-            // 覆盖安装换掉二进制后，系统设置里旧条目还在但已失效：给出针对性的修复路径，
-            // 否则用户盯着一个「已勾选」的开关无从下手
+        var message = failure.localizedMessage
+        if case .noAccessibilityPermission = failure {
+            // 覆盖安装换掉二进制后，系统设置里旧条目还在但已失效：先刷新三态再决定用哪版提示
             statusModel.refresh()
             if statusModel.accessibilityState == .invalidated {
-                message = """
-                **辅助功能授权已失效**
-
-                系统设置里仍列着 ClickToKnow，但覆盖安装改变了应用签名，旧授权不再匹配当前程序。
-                打开「设置 → 状态总览」点「修复授权」（菜单栏的「辅助功能权限」条目也可直接修复）会重建授权记录；
-                若仍不生效，请在列表中先关闭再打开开关，或移除条目后重新添加。
-                """
-            } else {
-                message = """
-                **未获得辅助功能权限**
-
-                抓取选词需要模拟 ⌘C。请到 系统设置 → 隐私与安全 → 辅助功能 勾选 ClickToKnow（菜单栏「辅助功能权限」条目可直达）。
-                若列表里已经勾选却仍不可用（覆盖安装后常见），打开「设置 → 状态总览」点「修复授权」重建授权记录。
-                """
+                message = SelectionFailure.accessibilityInvalidatedMessage
             }
-        case .secureInputActive:
-            message = """
-            **已跳过本次查询**
-
-            系统正处于安全输入状态（如密码框），为保护隐私不抓取选词。
-            """
-        case .blacklistedApp:
-            message = """
-            **已跳过本次查询**
-
-            当前应用在黑名单中，选中文本不会被抓取。可在「设置 → 隐私」管理自定义条目。
-            """
-        case .emptySelection:
-            message = "**未抓取到文本**：请先选中一段文字再按快捷键。"
-        case .timeout:
-            message = """
-            **抓取超时**
-
-            当前应用复制响应较慢，或禁止复制（部分 PDF / 密码管理器）。
-            """
-        case .targetChanged:
-            message = """
-            **已跳过本次查询**
-
-            等待取词期间前台应用已切换。为避免复制到其他应用的内容，本次抓取已取消；请重新选中文字后再按快捷键。
-            """
-        case .clipboardChangedExternally:
-            message = """
-            **已取消本次取词**
-
-            等待取词期间你复制了新的内容。为免把这份内容误当作选词发出去，本次取词已取消，剪贴板保持你的最新内容。
-            """
         }
         popover?.show(MarkdownRenderer.render(message), at: location, autoCloseAfter: 8)
     }
@@ -312,7 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 加载态不排自动关闭：流式增量不会刷新倒计时，而网络超时是 45s（单请求 20s），
         // 25s 的兜底会在慢请求上把弹窗关掉，连带取消在途查询。
         // 查询期间的时间上限交给网络层；结果落地后由 show 重新开始阅读倒计时。
-        popover?.show(MarkdownRenderer.render("查询中…"), at: location, autoCloseAfter: nil)
+        popover?.showLoading(at: location)
 
         let provider = ProviderFactory.make(snapshot)
         currentRequest = Task { [weak self] in
@@ -355,7 +320,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 展示成功释义（Markdown 渲染后入弹窗，自动关闭沿用上次时限）
+    /// 把成功释义落历史（关闭保存历史时跳过），返回记录 id 供弹窗收藏按钮定位
     private func recordHistory(
         _ result: Interpretation, snapshot: QuerySnapshot, fingerprint: String
     ) -> HistoryEntry.ID? {
@@ -364,7 +329,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// 展示来自本地历史的释义：标注来源与时间，不再追加重复记录。
-    /// 「重试」按钮走 bypassCache，会真正重新查询。
+    /// 「重新查询」按钮走 bypassCache，会真正重新查询。
     private func showReused(
         _ entry: HistoryEntry, interpretation: Interpretation, at location: NSPoint, retry: @escaping () -> Void
     ) {
@@ -404,7 +369,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return [popover.windowNumber]
         }
         panel.onClose = { [weak self] in
-            self?.popover?.holdOpen(false)
+            guard let self else { return }
+            self.popover?.holdOpen(false)
+            // 释义弹窗已关闭、追问对话也结束：这份素材不再有任何入口，清掉避免残留
+            if self.popover?.isVisible != true {
+                self.pendingFollowUp = nil
+            }
         }
         panel.onAnswered = { [weak self] question, result in
             self?.recordFollowUp(question, result)
@@ -440,17 +410,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         \(message)
 
-        ▸ 可在菜单栏「设置…」检查 Base URL / Model / 密钥
+        - 可在菜单栏「设置…」检查 Base URL / Model / 密钥；修正后点「重新查询」再试。
         """
         popover?.show(MarkdownRenderer.render(hint), at: location, retry: retry)
     }
 
     /// 首次启动弹系统授权框（AX 直读与模拟 ⌘C 都依赖辅助功能权限）。
-    /// 授权因覆盖安装签名变更而失效时不弹框：系统只会把用户引到一个已经勾选的开关上，
-    /// 正确入口是状态页 / 菜单栏的「修复授权」。
+    /// 授权因覆盖安装签名变更而失效时不再只是提示：系统只会把用户引到一个已经勾选的开关上，
+    /// 所以每次启动自动跑一次「修复授权」（重置 TCC 条目 + 重新提示），失败也由状态页给出原因；
+    /// 守卫保证一次运行内只自动修复一次，避免刷新状态时反复重置。
     private func requestAccessibilityIfNeeded() {
-        guard statusModel.accessibilityState != .invalidated else {
-            Log.app.warning("辅助功能授权已因签名变更失效，可在状态总览点「修复授权」重建")
+        if statusModel.accessibilityState == .invalidated {
+            guard !didAutoRepairAccessibility else { return }
+            didAutoRepairAccessibility = true
+            Log.app.warning("辅助功能授权已因签名变更失效，启动时自动重建授权记录")
+            statusModel.repairAccessibilityPermission()
             return
         }
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary

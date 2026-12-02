@@ -12,6 +12,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     /// 动态条目：menuWillOpen 时先拉最新状态再回填 title
     private let hotkeyItem = NSMenuItem(title: "快捷键", action: nil, keyEquivalent: "")
     private let permissionItem = NSMenuItem(title: "辅助功能权限", action: nil, keyEquivalent: "")
+    /// 密钥授权条目：只在钥匙串里的密钥需要重新授权时出现（覆盖安装后的典型症状），平时隐藏
+    private let secretItem = NSMenuItem(title: "API 密钥", action: nil, keyEquivalent: "")
     private let pauseItem = NSMenuItem(title: "暂停取词", action: nil, keyEquivalent: "")
     private let loginItem = NSMenuItem(title: "开机自启", action: nil, keyEquivalent: "")
     private let historyItem = NSMenuItem(title: "历史记录…", action: nil, keyEquivalent: "")
@@ -48,6 +50,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         permissionItem.target = self
         permissionItem.action = #selector(handlePermissionItem(_:))
         menu.addItem(permissionItem)
+
+        secretItem.target = self
+        secretItem.action = #selector(authorizeSecrets(_:))
+        menu.addItem(secretItem)
 
         pauseItem.target = self
         pauseItem.action = #selector(togglePause(_:))
@@ -108,6 +114,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         case .invalidated:
             permissionItem.title = "辅助功能权限：已失效（覆盖安装后签名变更）— 点此修复"
         }
+        // 聚合条目只需授权一次，全部配置一起恢复；授权成功后该项随下次刷新隐藏
+        let needsSecretAuthorization = statusModel.keySource == .keychainNeedsAuthorization
+        secretItem.isHidden = !needsSecretAuthorization
+        if needsSecretAuthorization {
+            secretItem.title = "API 密钥：需要授权访问钥匙串（覆盖安装后常见）— 点此授权"
+        }
         pauseItem.state = statusModel.hotKeyPaused ? .on : .off
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
     }
@@ -133,6 +145,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         } else {
             SystemSettingsOpener.openAccessibility()
         }
+    }
+
+    /// 密钥条目：就地触发系统钥匙串授权弹窗（用户选「始终允许」后当前版本不再打扰）
+    @objc private func authorizeSecrets(_ sender: Any?) {
+        statusModel.authorizeAPIKeys()
     }
 
     /// 暂停/恢复取词：实际注销/重注册由 SelectionMonitor 完成，勾选态下次展开菜单时刷新

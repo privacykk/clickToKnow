@@ -11,6 +11,29 @@ enum LLMTestState: Equatable {
     case failure(reason: String)
 }
 
+/// 编辑弹窗表单密钥的解析结果：由 `resolveFormKey` 一次判定，
+/// 测试连接 / 拉取模型 / 密钥提示 / 授权前置检查共用，避免各自重复「端点主机 + 输入判空」
+enum FormKeyState: Equatable {
+    /// 输入框填了新密钥：以输入（已清洗）为准
+    case input(String)
+    /// 环境变量 / .env 对所有配置优先生效
+    case environment(String)
+    /// 输入为空、端点主机未变：沿用该配置已存密钥（空串 = 尚未保存）
+    case stored(String)
+    /// 端点主机已改且该配置有已存 / 待授权密钥：不自动用于新地址，需重新输入
+    case blockedByHostChange
+    /// 没有可用密钥（新增配置不借用任何已存密钥；或该配置本就没有密钥）
+    case none
+
+    /// 测试 / 拉取实际要随请求带上的密钥
+    var requestKey: String {
+        switch self {
+        case .input(let key), .environment(let key), .stored(let key): return key
+        case .blockedByHostChange, .none: return ""
+        }
+    }
+}
+
 /// 编辑弹窗的保存结果：父视图据此刷新列表并给出提示
 struct LLMProfileSaveResult {
     /// 保存后的模型名
@@ -78,157 +101,21 @@ struct LLMProfileEditorSheet: View {
     }
 
     var body: some View {
+        // 密钥相关派生值一次读出，传给密钥区与底部区；避免 body 内多处各读一遍钥匙串
+        let keySource = statusModel.keySource
+        let existingMask = existingKeyMask
+        let needsAuth = needsKeyAuthorization
         VStack(spacing: 0) {
             header
 
             Form {
-                Section("供应商") {
-                    field("预设供应商") {
-                        Picker(selection: Binding(
-                            get: { presetID },
-                            set: { newID in
-                                presetID = newID
-                                applyPreset(newID)
-                            }
-                        )) {
-                            ForEach(ProviderPresets.all) { preset in
-                                Text(preset.name).tag(preset.id)
-                            }
-                        } label: {
-                            EmptyView()
-                        }
-                        .labelsHidden()
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-
-                Section("连接") {
-                    field("API 协议") {
-                        Picker(selection: $apiProtocol) {
-                            ForEach(APIProtocol.allCases) { apiProtocol in
-                                Text(apiProtocol.displayName).tag(apiProtocol)
-                            }
-                        } label: {
-                            EmptyView()
-                        }
-                        .labelsHidden()
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .onChange(of: apiProtocol) { _ in invalidateEndpointDerivations() }
-                    }
-
-                    field("Base URL") {
-                        endpointField(text: $baseURL, prompt: baseURLPlaceholder)
-                            .onChange(of: baseURL) { _ in invalidateEndpointDerivations() }
-                    }
-
-                    field("API Key") {
-                        endpointSecureField(text: $apiKeyInput, prompt: existingKeyMask == nil ? "sk-..." : "留空保持不变")
-                            .disabled(statusModel.keySource == .environment)
-                            .onChange(of: apiKeyInput) { _ in invalidateEndpointDerivations() }
-                        Text(keyHint)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if let existing, statusModel.keySource != .environment {
-                            if needsKeyAuthorization {
-                                keyAuthorizationCallout(existing)
-                            } else if AppConfig.shared.canMigrateLegacyAPIKey(for: existing) {
-                                Button("迁移旧密钥到钥匙串") { authorizeKey(for: existing) }
-                                    .neutralActionStyle()
-                            }
-                        }
-                        if (existingKeyMask != nil || needsKeyAuthorization) && statusModel.keySource != .environment {
-                            // 危险动作靠右单独一行，与授权按钮拉开距离，避免误点
-                            HStack {
-                                Spacer()
-                                Button(role: .destructive) { confirmingClearKey = true } label: {
-                                    Label("清除已存密钥", systemImage: "trash")
-                                }
-                                .destructiveActionStyle()
-                                .controlSize(.small)
-                                .help("删除该配置已保存的 API Key，需二次确认")
-                            }
-                        }
-                    }
-                }
-
-                Section("模型") {
-                    field("Model") {
-                        HStack(spacing: 8) {
-                            endpointField(text: $model, prompt: modelPlaceholder)
-                                .onChange(of: model) { _ in resetTestState() }
-                            Button { fetchModels() } label: {
-                                if fetchingModels {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                        .frame(width: 52) // 与按钮文案等宽，避免拉取中布局跳动
-                                } else {
-                                    Text("拉取模型")
-                                }
-                            }
-                            .neutralActionStyle()
-                            .disabled(fetchingModels || baseURL.trimmingCharacters(in: .whitespaces).isEmpty)
-                        }
-                        if let fetchError {
-                            Label(fetchError, systemImage: "exclamationmark.triangle.fill")
-                                .font(.footnote)
-                                .foregroundStyle(.red)
-                                .lineLimit(2)
-                        }
-                        if let fetchedModels {
-                            if fetchedModels.isEmpty {
-                                Text("该端点未返回可用模型")
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                Picker(selection: $model) {
-                                    ForEach(fetchedModels, id: \.self) { name in
-                                        Text(name).tag(name)
-                                    }
-                                } label: {
-                                    EmptyView()
-                                }
-                                .labelsHidden()
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                Text("已拉取 \(fetchedModels.count) 个模型，可直接选择")
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                            }
-                        } else if !suggestedModels.isEmpty {
-                            HStack(spacing: 8) {
-                                Text("推荐:")
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                                ForEach(suggestedModels, id: \.self) { name in
-                                    Button(name) {
-                                        model = name
-                                        resetTestState()
-                                    }
-                                    .controlSize(.small)
-                                }
-                                Spacer()
-                            }
-                        }
-                    }
-                }
-
-                Section {
-                    HStack(spacing: 10) {
-                        Button(testState == .testing ? "测试中…" : "测试连接") { runTest() }
-                            .neutralActionStyle()
-                            .disabled(testState == .testing)
-                        testResultView
-                        Spacer()
-                    }
-                    Text("以表单当前值发起一次最小请求；密钥无效、模型名写错会在这里直接暴露，不必等划词失败。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                formSection
+                keySection(keySource: keySource, existingMask: existingMask, needsAuth: needsAuth)
+                modelSection
             }
             .formStyle(.grouped)
 
-            footer
+            footer(keySource: keySource, existingMask: existingMask, needsAuth: needsAuth)
         }
         .frame(width: 520, height: 600)
         .confirmationDialog(
@@ -242,10 +129,187 @@ struct LLMProfileEditorSheet: View {
         }
     }
 
+    // MARK: - 表单分区
+
+    /// 供应商预设 + 协议 / Base URL
+    @ViewBuilder
+    private var formSection: some View {
+        Section("供应商") {
+            field("预设供应商") {
+                Picker(selection: Binding(
+                    get: { presetID },
+                    set: { newID in
+                        presetID = newID
+                        applyPreset(newID)
+                    }
+                )) {
+                    ForEach(ProviderPresets.all) { preset in
+                        Text(preset.name).tag(preset.id)
+                    }
+                } label: {
+                    EmptyView()
+                }
+                .labelsHidden()
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+
+        Section("连接") {
+            field("API 协议") {
+                Picker(selection: Binding(
+                    get: { apiProtocol },
+                    set: { newValue in
+                        guard newValue != apiProtocol else { return }
+                        apiProtocol = newValue
+                        // 手动改协议 = 不再跟随任何预设：applyPreset 会静默覆盖协议，
+                        // 预设下拉若仍停在旧供应商会误导用户
+                        presetID = ProviderPresets.customID
+                    }
+                )) {
+                    ForEach(APIProtocol.allCases) { apiProtocol in
+                        Text(apiProtocol.displayName).tag(apiProtocol)
+                    }
+                } label: {
+                    EmptyView()
+                }
+                .labelsHidden()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityHint("决定请求格式，与服务商文档中的协议一致")
+                .onChange(of: apiProtocol) { _ in invalidateEndpointDerivations() }
+                Text(protocolHint)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            field("Base URL") {
+                endpointField(text: $baseURL, prompt: baseURLPlaceholder)
+                    .onChange(of: baseURL) { _ in invalidateEndpointDerivations() }
+            }
+        }
+    }
+
+    /// 密钥输入 / 来源提示 / 授权入口 / 清除；派生值由 body 顶部一次读出后传入
+    private func keySection(
+        keySource: AppConfig.APIKeySource,
+        existingMask: String?,
+        needsAuth: Bool
+    ) -> some View {
+        Section("密钥") {
+            field("API Key") {
+                endpointSecureField(text: $apiKeyInput, prompt: existingMask == nil ? "sk-..." : "留空保持不变")
+                    .disabled(keySource == .environment)
+                    .onChange(of: apiKeyInput) { _ in invalidateEndpointDerivations() }
+                Text(keyHint(keySource: keySource, existingMask: existingMask, needsAuth: needsAuth))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let existing, keySource != .environment {
+                    if needsAuth {
+                        keyAuthorizationCallout(existing)
+                    } else if AppConfig.shared.canMigrateLegacyAPIKey(for: existing) {
+                        Button("迁移旧密钥到钥匙串") { authorizeKey(for: existing) }
+                            .neutralActionStyle()
+                    }
+                }
+                if (existingMask != nil || needsAuth), keySource != .environment {
+                    // 危险动作靠右单独一行，与授权按钮拉开距离，避免误点
+                    HStack {
+                        Spacer()
+                        Button(role: .destructive) { confirmingClearKey = true } label: {
+                            Label("清除密钥", systemImage: "trash")
+                        }
+                        .destructiveActionStyle()
+                        .controlSize(.small)
+                        .help("删除该配置已保存的 API Key，需二次确认")
+                    }
+                }
+            }
+        }
+    }
+
+    /// 模型名 / 拉取模型目录 / 连接测试
+    @ViewBuilder
+    private var modelSection: some View {
+        Section("模型") {
+            field("Model") {
+                HStack(spacing: CTKSpacing.m) {
+                    endpointField(text: $model, prompt: modelPlaceholder)
+                        .onChange(of: model) { _ in resetTestState() }
+                    Button { fetchModels() } label: {
+                        if fetchingModels {
+                            ProgressView()
+                                .controlSize(.small)
+                                .frame(width: 52) // 与按钮文案等宽，避免拉取中布局跳动
+                        } else {
+                            Text("拉取模型")
+                        }
+                    }
+                    .neutralActionStyle()
+                    .disabled(fetchingModels || baseURL.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+                if let fetchError {
+                    Label(fetchError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                }
+                if let fetchedModels {
+                    if fetchedModels.isEmpty {
+                        Text("该端点未返回可用模型")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Picker(selection: $model) {
+                            ForEach(fetchedModels, id: \.self) { name in
+                                Text(name).tag(name)
+                            }
+                        } label: {
+                            EmptyView()
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Text("已拉取 \(fetchedModels.count) 个模型，可直接选择")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if !suggestedModels.isEmpty {
+                    HStack(spacing: CTKSpacing.m) {
+                        Text("推荐:")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        ForEach(suggestedModels, id: \.self) { name in
+                            Button(name) {
+                                model = name
+                                resetTestState()
+                            }
+                            .controlSize(.small)
+                        }
+                        Spacer()
+                    }
+                }
+            }
+        }
+
+        Section {
+            HStack(spacing: 10) {
+                Button(testState == .testing ? "测试中…" : "测试连接") { runTest() }
+                    .neutralActionStyle()
+                    .disabled(testState == .testing)
+                testResultView
+                Spacer()
+            }
+            Text("以表单当前值发起一次最小请求；密钥无效、模型名写错会在这里直接暴露，不必等划词失败。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     // MARK: - 头尾
 
     private var header: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: CTKSpacing.m) {
             Image(systemName: existing == nil ? "plus.circle.fill" : "slider.horizontal.3")
                 .foregroundStyle(Color.accentColor)
             Text(existing == nil ? "添加 API 配置" : "编辑 API 配置")
@@ -253,12 +317,16 @@ struct LLMProfileEditorSheet: View {
             Spacer()
         }
         .padding(.horizontal, 20)
-        .padding(.top, 16)
+        .padding(.top, 20)
     }
 
     /// 底部操作区：校验提示 + 缺密钥预警 + 取消 / 仅保存 / 保存并启用
-    private var footer: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func footer(
+        keySource: AppConfig.APIKeySource,
+        existingMask: String?,
+        needsAuth: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: CTKSpacing.m) {
             Divider()
             if let notice {
                 Text(notice)
@@ -276,7 +344,7 @@ struct LLMProfileEditorSheet: View {
                         .neutralActionStyle()
                 }
             }
-            if missingKeyWarning {
+            if missingKeyWarning(keySource: keySource, existingMask: existingMask, needsAuth: needsAuth) {
                 Label("该供应商需要 API Key：现在保存，划词仍会回落系统词典。", systemImage: "exclamationmark.triangle.fill")
                     .font(.footnote)
                     .foregroundStyle(.orange)
@@ -296,7 +364,7 @@ struct LLMProfileEditorSheet: View {
             }
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, 14)
+        .padding(.vertical, 20)
     }
 
     // MARK: - 子视图与辅助
@@ -324,7 +392,7 @@ struct LLMProfileEditorSheet: View {
     /// 需要授权时的内联警示块：橙色底 + 醒目大按钮，重装后不会被用户错过；
     /// 文案讲清「弹窗里选什么」，一次授权对全部配置生效
     private func keyAuthorizationCallout(_ profile: APIProfile) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: CTKSpacing.m) {
             Label("已保存的密钥需要授权后才能使用", systemImage: "lock.fill")
                 .font(.callout)
                 .foregroundStyle(.orange)
@@ -342,8 +410,8 @@ struct LLMProfileEditorSheet: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.orange.opacity(0.35)))
+        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: CTKRadius.control))
+        .overlay(RoundedRectangle(cornerRadius: CTKRadius.control).stroke(Color.orange.opacity(0.35)))
     }
 
     /// 标题置顶、控件占满整行的字段块（与列表页视觉一致）
@@ -399,6 +467,16 @@ struct LLMProfileEditorSheet: View {
         }
     }
 
+    /// 协议选择器下方的动态说明：帮用户把「服务商」对到「协议」
+    private var protocolHint: String {
+        switch apiProtocol {
+        case .openAICompatible: return "OpenAI 兼容：DeepSeek / Qwen / Ollama 等大多数服务"
+        case .openAIResponses: return "OpenAI Responses：OpenAI 新版接口"
+        case .anthropic: return "Anthropic：Claude 系列"
+        case .gemini: return "Gemini：Google 系列"
+        }
+    }
+
     /// 已存密钥掩码（nil = 该配置没有密钥）
     private var existingKeyMask: String? {
         guard let existing else { return nil }
@@ -414,18 +492,25 @@ struct LLMProfileEditorSheet: View {
         existingKeySource == .keychainNeedsAuthorization
     }
 
+    /// 当前表单密钥的解析状态（见 resolveFormKey）
+    private var formKeyState: FormKeyState {
+        Self.resolveFormKey(existing: existing, baseURL: baseURL, input: apiKeyInput)
+    }
+
     /// 密钥来源提示：掩码回显 + 来源说明；密钥永不以明文出现在 UI
-    private var keyHint: String {
-        if statusModel.keySource == .environment {
+    private func keyHint(
+        keySource: AppConfig.APIKeySource, existingMask: String?, needsAuth: Bool
+    ) -> String {
+        if keySource == .environment {
             return "密钥已由环境变量 / .env 提供（\(statusModel.maskedKey ?? "")），对所有配置优先生效"
         }
-        if storedKeyBlockedByHostChange {
+        if case .blockedByHostChange = formKeyState {
             return "端点主机已变更：已存密钥不会自动用于新地址，请重新输入密钥后测试/拉取"
         }
-        if needsKeyAuthorization {
+        if needsAuth {
             return "需要授权访问钥匙串。授权一次即可继续使用全部已保存的密钥。"
         }
-        if let stored = existingKeyMask {
+        if let stored = existingMask {
             switch existingKeySource {
             case .legacyUserDefaults: return "\(stored) · 旧版明文存储，可迁移到钥匙串"
             case .session: return "\(stored) · 仅本次运行使用，退出后失效"
@@ -436,11 +521,13 @@ struct LLMProfileEditorSheet: View {
     }
 
     /// 保存前的缺密钥预警：端点/模型已填好、该供应商要密钥，但没有输入也没有已存密钥
-    private var missingKeyWarning: Bool {
+    private func missingKeyWarning(
+        keySource: AppConfig.APIKeySource, existingMask: String?, needsAuth: Bool
+    ) -> Bool {
         guard LLMProviderSupport.sanitizedAPIKey(apiKeyInput).isEmpty,
-              existingKeyMask == nil,
-              !needsKeyAuthorization,
-              statusModel.keySource != .environment,
+              existingMask == nil,
+              !needsAuth,
+              keySource != .environment,
               !baseURL.trimmingCharacters(in: .whitespaces).isEmpty,
               !model.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
         return !(ProviderPresets.matching(baseURL: baseURL)?.apiKeyOptional ?? false)
@@ -473,41 +560,48 @@ struct LLMProfileEditorSheet: View {
         fetchError = nil
     }
 
-    /// 表单当前值对应的密钥。
+    /// 表单密钥解析（纯逻辑，单测注入独立 config 验证）。
     ///
     /// 规则刻意保守：**新增配置一律不借用任何已存密钥**。否则 A 有密钥、新增 B 不填密钥时，
     /// 「测试连接 / 拉取模型」会把 A 的密钥发往 B 的地址，而保存 B 时并不会复制该密钥，
     /// 测试通过与真实划词行为也不一致。编辑已有配置时只用它自己的密钥（含归属它的遗留存储），
     /// 且端点主机变了就不再自动沿用——密钥是按端点授权出去的。
-    private func effectiveFormKey() -> String {
-        let input = LLMProviderSupport.sanitizedAPIKey(apiKeyInput)
-        if !input.isEmpty { return input }
-        let config = AppConfig.shared
+    nonisolated static func resolveFormKey(
+        existing: APIProfile?,
+        baseURL: String,
+        input: String,
+        config: AppConfig = .shared
+    ) -> FormKeyState {
+        let sanitized = LLMProviderSupport.sanitizedAPIKey(input)
+        if !sanitized.isEmpty { return .input(sanitized) }
         // 环境变量/.env 对所有配置优先生效，与划词读取链一致
-        if config.apiKeyFromEnvironment { return config.effectiveAPIKey(for: nil) }
-        guard let existing, LLMProviderSupport.sameEndpointHost(existing.baseURL, baseURL) else { return "" }
-        return config.effectiveAPIKey(for: existing)
-    }
-
-    /// 端点主机已改动且存在可沿用的已存密钥：测试/拉取不会带上该密钥，需要提示用户重新确认
-    private var storedKeyBlockedByHostChange: Bool {
-        guard let existing, existingKeyMask != nil || needsKeyAuthorization else { return false }
-        guard LLMProviderSupport.sanitizedAPIKey(apiKeyInput).isEmpty else { return false }
-        return !LLMProviderSupport.sameEndpointHost(existing.baseURL, baseURL)
+        if config.apiKeyFromEnvironment { return .environment(config.effectiveAPIKey(for: nil)) }
+        guard let existing else { return .none }
+        guard LLMProviderSupport.sameEndpointHost(existing.baseURL, baseURL) else {
+            // 只有「确实有一把密钥可能被带走」时才算阻断，否则只是普通的没有密钥
+            return config.storedKeySource(for: existing) == .none ? .none : .blockedByHostChange
+        }
+        return .stored(config.effectiveAPIKey(for: existing))
     }
 
     private func authorizeKey(for profile: APIProfile) {
-        let authorized = AppConfig.shared.authorizeAPIKey(for: profile)
-        statusModel.refresh()
-        notice = authorized ? "钥匙串密钥可用（一次授权，全部配置通用）" : "钥匙串密钥暂不可用，请确认已授权或解锁钥匙串后重试。"
-        noticeIsError = !authorized
+        switch statusModel.authorizeAPIKey(for: profile) {
+        case .authorized:
+            notice = "钥匙串密钥可用（一次授权，全部配置通用）"
+            noticeIsError = false
+        case .cancelled:
+            notice = "已取消授权，本次不读取钥匙串中的密钥。"
+            noticeIsError = false
+        case .denied:
+            notice = "钥匙串密钥暂不可用，请确认已在系统弹窗中选择「始终允许」并输入登录密码。"
+            noticeIsError = true
+        }
     }
 
-    /// 测试和拉取是显式操作，且只为同一端点读取它自己的密钥。
+    /// 测试和拉取是显式操作，且只为同一端点读取它自己的密钥：
+    /// 沿用已存密钥但它还锁着时，先就地授权，授权被拒则中止本次请求
     private func prepareFormKey() -> Bool {
-        guard let existing, !AppConfig.shared.apiKeyFromEnvironment, needsKeyAuthorization,
-              LLMProviderSupport.sanitizedAPIKey(apiKeyInput).isEmpty,
-              LLMProviderSupport.sameEndpointHost(existing.baseURL, baseURL) else { return true }
+        guard let existing, needsKeyAuthorization, case .stored = formKeyState else { return true }
         authorizeKey(for: existing)
         return !needsKeyAuthorization
     }
@@ -523,7 +617,7 @@ struct LLMProfileEditorSheet: View {
         Task { @MainActor in
             let result = await LLMConnectionTester().test(
                 baseURL: baseURL,
-                apiKey: effectiveFormKey(),
+                apiKey: formKeyState.requestKey,
                 model: model,
                 apiProtocol: apiProtocol
             )
@@ -547,7 +641,7 @@ struct LLMProfileEditorSheet: View {
         // 输入快照：请求参数与「回来时该不该采用」都以发起时刻为准
         let requestBaseURL = baseURL
         let requestProtocol = apiProtocol
-        let requestKey = effectiveFormKey()
+        let requestKey = formKeyState.requestKey
         fetchingModels = true
         fetchError = nil
         Task { @MainActor in
@@ -626,7 +720,7 @@ struct LLMProfileEditorSheet: View {
         }
 
         onSaved(LLMProfileSaveResult(
-            model: profile.model,
+            model: savedProfile.model,
             activated: activate,
             sessionOnly: sessionOnly
         ))

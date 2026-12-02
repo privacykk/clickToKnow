@@ -21,7 +21,8 @@ struct LLMSettingsTabView: View {
     @State private var followUpEditorPresented = false
     @EnvironmentObject private var statusModel: AppStatusModel
 
-    /// 已配置的 API 列表（保存/删除/切换后从 AppConfig 重新拉取）
+    /// 配置列表的刷新信号：保存/删除/切换后经 reload() 重新赋值，
+    /// 让 body 顶部的快照重新读取；列表内容本身以快照为准。
     @State private var profiles: [APIProfile] = []
 
     /// 弹窗编辑目标；nil = 不显示弹窗
@@ -40,11 +41,11 @@ struct LLMSettingsTabView: View {
     }
 
     var body: some View {
-        // 一次性计算待授权列表：横幅与结论卡共用，避免 body 每次渲染重复全量扫描
-        let pendingAuthorization = authorizationPendingProfiles
+        // 一次读出全部派生信息（生效项 / 每行状态与密钥来源），渲染期间不再触达 AppConfig
+        let snapshot = AppConfig.shared.profileSnapshot()
         Form {
             Section {
-                statusCard
+                statusCard(snapshot)
                 if let notice {
                     Text(notice)
                         .font(.footnote)
@@ -55,28 +56,26 @@ struct LLMSettingsTabView: View {
 
             // 重装后密钥需要重新授权：把入口从「编辑弹窗里的小按钮」提到页面顶部，
             // 一次系统授权即恢复全部配置（钥匙串已聚合为单条目存储）
-            if !pendingAuthorization.isEmpty {
+            if !snapshot.authorizationPending.isEmpty {
                 Section {
-                    authorizationBanner(pendingAuthorization)
+                    authorizationBanner(snapshot.authorizationPending)
                 }
             }
 
             Section("释义偏好") {
-                Picker("释义模板", selection: $explanationStyle) {
+                Picker("释义模板", selection: persisted($explanationStyle) { AppConfig.shared.explanationStyle = $0 }) {
                     ForEach(ExplanationStyle.allCases) { style in
                         Text(style.title).tag(style)
                     }
                 }
-                .onChange(of: explanationStyle) { AppConfig.shared.explanationStyle = $0 }
-                Picker("输出语言", selection: $outputLanguage) {
+                Picker("输出语言", selection: persisted($outputLanguage) { AppConfig.shared.outputLanguage = $0 }) {
                     ForEach(OutputLanguage.allCases) { language in
                         Text(language.title).tag(language)
                     }
                 }
-                .onChange(of: outputLanguage) { AppConfig.shared.outputLanguage = $0 }
                 .help("「跟随模板」沿用模板自身的语言规则；显式语言对翻译模板是目标语言。")
                 HStack {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: CTKSpacing.xs) {
                         Text("自定义提示词")
                         Text(customPromptSummary)
                             .font(.caption)
@@ -89,12 +88,11 @@ struct LLMSettingsTabView: View {
                         .neutralActionStyle()
                 }
                 .help("附加在所选模板之后的额外要求，不会替换模板。")
-                Toggle("允许对选中内容提问", isOn: $showsFollowUp)
-                    .onChange(of: showsFollowUp) { AppConfig.shared.showsFollowUpPrompt = $0 }
+                Toggle("允许对选中内容提问", isOn: persisted($showsFollowUp) { AppConfig.shared.showsFollowUpPrompt = $0 })
                     .help("释义弹窗的动作条出现「提问」按钮，可对选中文本继续提问（需大模型可用，系统词典无法追问）。")
                 if showsFollowUp {
                     HStack {
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: CTKSpacing.xs) {
                             Text("追问快捷提示词")
                             Text(followUpShortcutsSummary)
                                 .font(.caption)
@@ -107,23 +105,21 @@ struct LLMSettingsTabView: View {
                             .neutralActionStyle()
                     }
                     .help("追问面板里的快捷按钮：点一下把提示词填入输入框。")
-                    Toggle("追问面板常驻", isOn: $pinsFollowUp)
-                        .onChange(of: pinsFollowUp) { AppConfig.shared.pinsFollowUpPanel = $0 }
+                    Toggle("追问面板常驻", isOn: persisted($pinsFollowUp) { AppConfig.shared.pinsFollowUpPanel = $0 })
                         .help("打开后，问完不会因点击别处而消失：追问面板与释义弹窗都保持显示，直到点 × 或按 Esc。")
                 }
-                Toggle("流式显示释义", isOn: $streamsResults)
-                    .onChange(of: streamsResults) { AppConfig.shared.streamsLLMResults = $0 }
+                Toggle("流式显示释义", isOn: persisted($streamsResults) { AppConfig.shared.streamsLLMResults = $0 })
                     .help("如果 API 端点或代理仅支持整包响应，可关闭此项。")
             }
 
             Section("已配置的 API") {
-                if profiles.isEmpty {
+                if snapshot.rows.isEmpty {
                     Text("还没有配置。添加后可一键切换、随时编辑，保存即生效。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-                ForEach(profiles) { profile in
-                    profileRow(profile)
+                ForEach(snapshot.rows, id: \.profile.id) { row in
+                    profileRow(row)
                 }
                 Button {
                     editorTarget = EditorTarget(profile: nil)
@@ -155,6 +151,7 @@ struct LLMSettingsTabView: View {
                 notice = AppConfig.shared.customPrompt.isEmpty
                     ? "已清除自定义提示词，下次查询恢复模板默认行为。"
                     : "自定义提示词已更新，下次查询即生效。"
+                noticeIsError = false
             }
         }
         .sheet(isPresented: $followUpEditorPresented, onDismiss: {
@@ -196,54 +193,44 @@ struct LLMSettingsTabView: View {
         return followUpShortcuts.map(\.title).joined(separator: " · ")
     }
 
-    private var activeProfile: APIProfile? {
-        AppConfig.shared.activeProfile
-    }
-
-    private var statusCard: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: cardIcon)
-                .font(.system(size: 24))
-                .foregroundStyle(cardColor)
+    private func statusCard(_ snapshot: AppConfig.ProfileSnapshot) -> some View {
+        HStack(alignment: .center, spacing: CTKSpacing.l) {
+            Image(systemName: cardIcon(snapshot))
+                .font(.system(size: CTKFont.cardIcon))
+                .foregroundStyle(cardColor(snapshot))
             VStack(alignment: .leading, spacing: 3) {
-                Text(cardTitle)
+                Text(cardTitle(snapshot))
                     .font(.headline)
-                Text(cardDetail)
+                Text(cardDetail(snapshot))
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
-            if let activeProfile, statusModel.llmStatus != .ready {
-                if statusModel.keySource == .keychainNeedsAuthorization {
+            if let activeProfile = snapshot.activeProfile, snapshot.llmStatus != .ready {
+                if snapshot.keySource == .keychainNeedsAuthorization {
                     // 一键就地授权，不再让用户钻进编辑弹窗找小按钮
-                    Button("一键授权密钥") { authorizeAll() }
+                    Button("授权访问密钥") { authorizeAll() }
                         .repairActionStyle()
                 } else {
                     Button("补全配置") { editorTarget = EditorTarget(profile: activeProfile) }
                         .buttonStyle(.borderedProminent)
                 }
-            } else if activeProfile == nil {
-                Button("添加配置") { editorTarget = EditorTarget(profile: nil) }
+            } else if snapshot.activeProfile == nil {
+                Button("添加 API 配置…") { editorTarget = EditorTarget(profile: nil) }
                     .buttonStyle(.borderedProminent)
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, CTKSpacing.s)
     }
 
     // MARK: - 密钥授权横幅
 
-    /// 需要授权密钥的配置（环境变量密钥对所有配置优先生效，此时无需授权）
-    private var authorizationPendingProfiles: [APIProfile] {
-        guard !AppConfig.shared.apiKeyFromEnvironment else { return [] }
-        return profiles.filter { AppConfig.shared.storedKeySource(for: $0) == .keychainNeedsAuthorization }
-    }
-
     /// 顶部醒目横幅：讲清「为什么弹授权、点哪里、选什么」，小白也能一步完成
-    private func authorizationBanner(_ pending: [APIProfile]) -> some View {
-        HStack(alignment: .center, spacing: 12) {
+    private func authorizationBanner(_ pending: [AppConfig.ProfileSnapshot.Row]) -> some View {
+        HStack(alignment: .center, spacing: CTKSpacing.l) {
             Image(systemName: "lock.shield.fill")
-                .font(.system(size: 24))
+                .font(.system(size: CTKFont.cardIcon))
                 .foregroundStyle(.orange)
             VStack(alignment: .leading, spacing: 3) {
                 Text("已存密钥需要授权（\(pending.count) 个配置）")
@@ -262,57 +249,63 @@ struct LLMSettingsTabView: View {
             .repairActionStyle()
             .help("系统弹出钥匙串授权框时选「始终允许」，对所有配置生效")
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, CTKSpacing.s)
     }
 
-    /// 一键授权全部配置：聚合存储下系统只弹一次授权框
+    /// 一键授权全部配置：先弹指引再交给系统授权框（聚合存储下系统只弹一次）
     private func authorizeAll() {
-        let authorized = AppConfig.shared.authorizeAllAPIKeys()
+        switch statusModel.authorizeAPIKeys() {
+        case .authorized:
+            notice = "密钥授权完成，全部配置已恢复可用。"
+            noticeIsError = false
+        case .cancelled:
+            notice = "已取消授权。需要时再点「授权访问密钥」，在系统弹窗中选择「始终允许」。"
+            noticeIsError = false
+        case .denied:
+            notice = "授权未完成：请在系统弹窗中选择「始终允许」并输入登录密码后重试。"
+            noticeIsError = true
+        }
         reload()
-        statusModel.refresh()
-        notice = authorized
-            ? "密钥授权完成，全部配置已恢复可用。"
-            : "授权未完成：请在系统弹窗中选择「允许」或「始终允许」后重试。"
-        noticeIsError = !authorized
     }
 
-    private var cardIcon: String {
-        switch statusModel.llmStatus {
+    private func cardIcon(_ snapshot: AppConfig.ProfileSnapshot) -> String {
+        switch snapshot.llmStatus {
         case .ready: return "checkmark.seal.fill"
         case .missingKey: return "exclamationmark.triangle.fill"
-        case .notConfigured: return activeProfile == nil ? "sparkles" : "exclamationmark.triangle.fill"
+        case .notConfigured: return snapshot.activeProfile == nil ? "sparkles" : "exclamationmark.triangle.fill"
         }
     }
 
-    private var cardColor: Color {
-        switch statusModel.llmStatus {
+    private func cardColor(_ snapshot: AppConfig.ProfileSnapshot) -> Color {
+        switch snapshot.llmStatus {
         case .ready: return .green
         case .missingKey: return .orange
-        case .notConfigured: return activeProfile == nil ? .secondary : .orange
+        case .notConfigured: return snapshot.activeProfile == nil ? .secondary : .orange
         }
     }
 
-    private var cardTitle: String {
-        switch statusModel.llmStatus {
+    private func cardTitle(_ snapshot: AppConfig.ProfileSnapshot) -> String {
+        switch snapshot.llmStatus {
         case .ready: return "大模型已就绪"
         case .missingKey:
-            return statusModel.keySource == .keychainNeedsAuthorization ? "API Key 需要授权" : "已配置，但还缺 API Key"
+            return snapshot.keySource == .keychainNeedsAuthorization ? "API Key 需要授权" : "已配置，但还缺 API Key"
         case .notConfigured:
-            return activeProfile == nil ? "尚未添加 API 配置" : "当前配置不完整"
+            return snapshot.activeProfile == nil ? "尚未添加 API 配置" : "当前配置不完整"
         }
     }
 
-    private var cardDetail: String {
-        switch statusModel.llmStatus {
+    private func cardDetail(_ snapshot: AppConfig.ProfileSnapshot) -> String {
+        let model = snapshot.activeProfile?.model ?? ""
+        switch snapshot.llmStatus {
         case .ready:
-            return "当前使用「\(statusModel.activeModel)」· \(statusModel.activeBaseURL)"
+            return "当前使用「\(model)」· \(snapshot.activeProfile?.baseURL ?? "")"
         case .missingKey:
-            if statusModel.keySource == .keychainNeedsAuthorization {
-                return "「\(statusModel.activeModel)」暂用系统词典。授权访问钥匙串后可继续用大模型。"
+            if snapshot.keySource == .keychainNeedsAuthorization {
+                return "「\(model)」暂用系统词典。授权访问钥匙串后可继续用大模型。"
             }
-            return "「\(statusModel.activeModel)」已保存为当前使用，填入密钥后立即生效；否则划词仍走系统词典。"
+            return "「\(model)」已保存为当前使用，填入密钥后立即生效；否则划词仍走系统词典。"
         case .notConfigured:
-            return activeProfile == nil
+            return snapshot.activeProfile == nil
                 ? "现在由 macOS 系统词典兜底；添加配置后划词释义改由大模型生成。"
                 : "缺少端点或模型，请打开编辑补全后保存。"
         }
@@ -320,17 +313,19 @@ struct LLMSettingsTabView: View {
 
     // MARK: - 已配置列表
 
-    private func profileRow(_ profile: APIProfile) -> some View {
-        HStack(alignment: .top, spacing: 10) {
+    /// 行的全部派生信息（生效 / 状态 / 密钥）来自快照，不再逐行回读 AppConfig
+    private func profileRow(_ row: AppConfig.ProfileSnapshot.Row) -> some View {
+        let profile = row.profile
+        return HStack(alignment: .top, spacing: 10) {
             Button {
                 activate(profile)
             } label: {
-                Image(systemName: isActive(profile) ? "largecircle.fill.circle" : "circle")
-                    .font(.system(size: 15))
-                    .foregroundStyle(isActive(profile) ? Color.accentColor : Color.secondary)
+                Image(systemName: row.isActive ? "largecircle.fill.circle" : "circle")
+                    .font(.system(size: CTKFont.title))
+                    .foregroundStyle(row.isActive ? Color.accentColor : Color.secondary)
             }
             .buttonStyle(.plain)
-            .help(isActive(profile) ? "当前使用中" : "设为当前使用")
+            .help(row.isActive ? "当前使用中" : "设为当前使用")
             .padding(.top, 3)
 
             // 整行包进 Button 时，Form 的行高估算会偏向控件行高：三行文本被压扁、内容溢出到相邻行，
@@ -353,7 +348,7 @@ struct LLMSettingsTabView: View {
                         .padding(.vertical, 1)
                         .background(.quaternary, in: Capsule())
                         .fixedSize()
-                    if hasStoredKey(profile) {
+                    if row.hasStoredKey {
                         Image(systemName: "key.fill")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -369,9 +364,9 @@ struct LLMSettingsTabView: View {
                     .help(profile.baseURL)
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(rowStatusColor(profile))
+                        .fill(rowStatusColor(row.status))
                         .frame(width: 6, height: 6)
-                    Text(rowStatusText(profile))
+                    Text(rowStatusText(row))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -379,7 +374,7 @@ struct LLMSettingsTabView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
-            // 箭头与文字同属一个点击区域：整块（含箭头）都能打开编辑，不再是「看着能点、点了没反应」
+            // 整块（含右侧箭头所在的区域）都能打开编辑；箭头只是装饰，不再单独挂手势
             .contentShape(Rectangle())
             .onTapGesture { openEditor(for: profile) }
             .help("编辑该配置")
@@ -391,9 +386,7 @@ struct LLMSettingsTabView: View {
             Image(systemName: "chevron.right")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
-                .padding(.top, 2)
-                .contentShape(Rectangle())
-                .onTapGesture { openEditor(for: profile) }
+                .padding(.top, CTKSpacing.xs)
                 .accessibilityHidden(true)
 
             Button(role: .destructive) {
@@ -404,6 +397,7 @@ struct LLMSettingsTabView: View {
             }
             .buttonStyle(.plain)
             .help("删除该配置（连同其密钥），需二次确认")
+            .accessibilityLabel("删除该配置")
         }
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -414,18 +408,8 @@ struct LLMSettingsTabView: View {
         editorTarget = EditorTarget(profile: profile)
     }
 
-    /// 该配置是否当前启用
-    private func isActive(_ profile: APIProfile) -> Bool {
-        activeProfile?.id == profile.id
-    }
-
-    /// 该配置是否已有可用密钥（环境变量对所有配置生效）
-    private func hasStoredKey(_ profile: APIProfile) -> Bool {
-        AppConfig.shared.storedKeyMask(for: profile) != nil || AppConfig.shared.apiKeyFromEnvironment
-    }
-
-    private func rowStatusColor(_ profile: APIProfile) -> Color {
-        switch AppConfig.shared.llmStatus(for: profile) {
+    private func rowStatusColor(_ status: AppConfig.LLMStatus) -> Color {
+        switch status {
         case .ready: return .green
         case .missingKey: return .orange
         case .notConfigured: return .red
@@ -433,12 +417,12 @@ struct LLMSettingsTabView: View {
     }
 
     /// 行内状态：启用与否 + 可用性，与状态总览使用同一判定
-    private func rowStatusText(_ profile: APIProfile) -> String {
-        let prefix = isActive(profile) ? "使用中" : "未启用"
-        switch AppConfig.shared.llmStatus(for: profile) {
+    private func rowStatusText(_ row: AppConfig.ProfileSnapshot.Row) -> String {
+        let prefix = row.isActive ? "使用中" : "未启用"
+        switch row.status {
         case .ready: return "\(prefix) · 可用"
         case .missingKey:
-            if AppConfig.shared.storedKeySource(for: profile) == .keychainNeedsAuthorization {
+            if row.keySource == .keychainNeedsAuthorization {
                 return "\(prefix) · 需要授权访问密钥"
             }
             return "\(prefix) · 缺少密钥，划词回落系统词典"
@@ -459,6 +443,20 @@ struct LLMSettingsTabView: View {
         followUpShortcuts = AppConfig.shared.followUpShortcuts
     }
 
+    /// 把本地 @State 与 AppConfig 写入口接成一个 Binding：选值即持久化，
+    /// 替代每个控件后重复的 `.onChange(of:) { AppConfig.shared.x = $0 }` 样板
+    private func persisted<Value>(
+        _ binding: Binding<Value>, write: @escaping (Value) -> Void
+    ) -> Binding<Value> {
+        Binding(
+            get: { binding.wrappedValue },
+            set: { newValue in
+                binding.wrappedValue = newValue
+                write(newValue)
+            }
+        )
+    }
+
     /// 弹窗保存成功：刷新列表并给出结果提示
     private func handleSaved(_ result: LLMProfileSaveResult) {
         reload()
@@ -475,7 +473,7 @@ struct LLMSettingsTabView: View {
 
     /// 一键切换启用配置
     private func activate(_ profile: APIProfile) {
-        guard !isActive(profile) else { return }
+        guard AppConfig.shared.activeProfile?.id != profile.id else { return }
         AppConfig.shared.activeProfileID = profile.id
         reload()
         notice = "已切换当前使用的 API：「\(profile.model)」"
@@ -486,7 +484,7 @@ struct LLMSettingsTabView: View {
     /// 删除配置（连同其钥匙串密钥）；正在编辑/已启用都会被妥善收尾
     private func removeProfile(_ profile: APIProfile) {
         let config = AppConfig.shared
-        let wasActive = isActive(profile)
+        let wasActive = config.activeProfile?.id == profile.id
         guard config.deleteProfile(id: profile.id) else {
             notice = "无法确认密钥已删除。请授权访问钥匙串后重试。"
             noticeIsError = true

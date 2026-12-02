@@ -29,7 +29,7 @@ struct FollowUpShortcutsEditorSheet: View {
     private var isFull: Bool { drafts.count >= AppConfig.followUpShortcutsLimit }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: CTKSpacing.l) {
             Text("追问快捷提示词")
                 .font(.headline)
             Text("显示在「对选中内容提问」面板里：点一下把提示词填入输入框，可再修改后发送。最多 \(AppConfig.followUpShortcutsLimit) 条。")
@@ -76,20 +76,22 @@ struct FollowUpShortcutsEditorSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 600)
+        // 与 API 配置 / 自定义提示词弹窗统一 520 宽：去掉两侧 20 内边距后仍有约 260pt 留给提示词列，
+        // 160pt 文案列 + 排序/删除按钮放得下，占位提示不换行
+        .frame(width: 520)
     }
 
     /// 单行：按钮文案 + 提示词 + 排序/删除
     private func row(_ draft: Binding<Draft>) -> some View {
         let index = drafts.firstIndex { $0.id == draft.wrappedValue.id }
-        return HStack(alignment: .top, spacing: 8) {
+        return HStack(alignment: .top, spacing: CTKSpacing.m) {
             TextField("按钮文案", text: draft.title)
                 .frame(width: 160)
                 .help("面板上显示的按钮文字")
             TextField("提示词（填入输入框的内容）", text: draft.prompt, axis: .vertical)
                 .lineLimit(1...3)
                 .help("点击按钮后填入提问输入框的内容")
-            VStack(spacing: 2) {
+            VStack(spacing: CTKSpacing.xs) {
                 Button { move(index, by: -1) } label: { Image(systemName: "chevron.up") }
                     .buttonStyle(.plain)
                     .disabled(index == nil || index == 0)

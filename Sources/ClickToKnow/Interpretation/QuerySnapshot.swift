@@ -42,7 +42,7 @@ struct QuerySnapshot: Equatable {
         self.baseURL = baseURL
         self.model = model
         self.apiKey = sanitizedKey
-        // 判定规则与 AppConfig.hasLLMConfig 完全一致（端点/模型齐备 + 密钥或密钥可选预设）
+        // 判定规则与 AppConfig.llmStatus 的 .ready 完全一致（端点/模型齐备 + 密钥或密钥可选预设）
         self.usesLLM = !localDictionaryOnly
             && AppConfig.llmStatus(baseURL: baseURL, apiKey: sanitizedKey, model: model) == .ready
         self.sendsContext = sendsContext

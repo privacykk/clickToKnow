@@ -7,42 +7,29 @@ import XCTest
 /// 两类缺陷的共同触发条件是「钥匙串写入失败」与「切换生效配置」，
 /// 用真实钥匙串既不可控也会动到开发者本机数据，因此这里注入 `InMemorySecretStore`。
 final class SecretIsolationTests: XCTestCase {
-    private var suiteName: String!
-    private var defaults: UserDefaults!
+    private var suite: TestHelpers.IsolatedDefaults!
+    private var defaults: UserDefaults { suite.defaults }
     private var secrets: TestHelpers.InMemorySecretStore!
 
     override func setUp() {
         super.setUp()
-        suiteName = "ctk-secret-test-\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suiteName)
+        suite = TestHelpers.makeIsolatedSuite(prefix: "ctk-secret-test")
         secrets = TestHelpers.InMemorySecretStore()
     }
 
     override func tearDown() {
-        defaults.removePersistentDomain(forName: suiteName)
+        suite.cleanUp()
         super.tearDown()
     }
 
-    private func makeConfig() -> AppConfig {
-        AppConfig(defaults: defaults, secrets: secrets)
-    }
-
-    private func makeProfile(
-        id: UUID = UUID(),
-        baseURL: String = "https://api.deepseek.com",
-        model: String = "deepseek-chat"
-    ) -> APIProfile {
-        APIProfile(id: id, apiProtocol: .openAICompatible, baseURL: baseURL, model: model)
-    }
-
     func test_savingChangedEndpointDoesNotReuseStoredKey() {
-        let config = makeConfig()
-        let original = config.upsertProfile(makeProfile())
+        let config = TestHelpers.makeConfig(defaults: defaults, secrets: secrets)
+        let original = config.upsertProfile(TestHelpers.makeProfile())
         XCTAssertTrue(config.setAPIKey("test-old-key", for: original))
-        let sameHost = makeProfile(id: original.id, baseURL: "https://api.deepseek.com/v1")
+        let sameHost = TestHelpers.makeProfile(id: original.id, baseURL: "https://api.deepseek.com/v1")
         XCTAssertEqual(config.saveEditedProfile(sameHost), .saved(sameHost))
         XCTAssertNotNil(config.storedKeyMask(for: sameHost))
-        let differentHost = makeProfile(id: original.id, baseURL: "https://different.example/v1")
+        let differentHost = TestHelpers.makeProfile(id: original.id, baseURL: "https://different.example/v1")
         guard case .saved(let replacement) = config.saveEditedProfile(differentHost) else {
             return XCTFail("未保存新端点")
         }
@@ -52,10 +39,10 @@ final class SecretIsolationTests: XCTestCase {
     }
 
     func test_failedKeyReplacementLeavesOldEndpointAndKeyUsable() {
-        let config = makeConfig()
-        let original = config.upsertProfile(makeProfile())
+        let config = TestHelpers.makeConfig(defaults: defaults, secrets: secrets)
+        let original = config.upsertProfile(TestHelpers.makeProfile())
         XCTAssertTrue(config.setAPIKey("old-key", for: original))
-        let edited = makeProfile(id: original.id, baseURL: "https://different.example/v1")
+        let edited = TestHelpers.makeProfile(id: original.id, baseURL: "https://different.example/v1")
         secrets.failSaves = true
         XCTAssertEqual(config.saveEditedProfile(edited, key: "new-key"), .keyNotSaved)
         XCTAssertEqual(config.activeProfile, original)
@@ -66,13 +53,13 @@ final class SecretIsolationTests: XCTestCase {
         XCTAssertNotEqual(replacement.id, original.id)
         XCTAssertEqual(config.activeProfile, replacement)
         XCTAssertEqual(config.apiKey, "new-key")
-        XCTAssertEqual(makeConfig().apiKey, "")
+        XCTAssertEqual(TestHelpers.makeConfig(defaults: defaults, secrets: secrets).apiKey, "")
     }
 
     func test_failedSaveRequiresExplicitSessionChoiceAndDoesNotPersistKey() {
-        let profileA = makeProfile(baseURL: "https://api.deepseek.com")
-        let profileB = makeProfile(baseURL: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k")
-        let config = makeConfig()
+        let profileA = TestHelpers.makeProfile(baseURL: "https://api.deepseek.com")
+        let profileB = TestHelpers.makeProfile(baseURL: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k")
+        let config = TestHelpers.makeConfig(defaults: defaults, secrets: secrets)
         config.upsertProfile(profileA)
         config.upsertProfile(profileB)
 
@@ -97,13 +84,13 @@ final class SecretIsolationTests: XCTestCase {
         config.activeProfileID = profileA.id
         XCTAssertEqual(config.effectiveAPIKey(for: profileA), "sk-aaaa-secret-a")
         XCTAssertEqual(config.apiKeySource, .session)
-        XCTAssertEqual(makeConfig().apiKeySource, .none)
+        XCTAssertEqual(TestHelpers.makeConfig(defaults: defaults, secrets: secrets).apiKeySource, .none)
         XCTAssertNil(defaults.string(forKey: "apiKey"))
     }
 
     func test_lockedKeyDoesNotPromptUntilExplicitAuthorizationAndCanRetry() {
-        let config = makeConfig()
-        let profile = config.upsertProfile(makeProfile())
+        let config = TestHelpers.makeConfig(defaults: defaults, secrets: secrets)
+        let profile = config.upsertProfile(TestHelpers.makeProfile())
         let account = AppConfig.keychainAccount(for: profile.id)
         secrets.storage[account] = "test-locked-key"
         secrets.lockedAccounts = [account]
@@ -129,11 +116,11 @@ final class SecretIsolationTests: XCTestCase {
     /// 重启迁移不得把遗留明文迁到「新的生效配置」名下：
     /// 归属 A 的明文在 restart 时若 B 生效，B 拿不到，A 也不因此丢密钥。
     func test_migrationDoesNotReassignOwnedPlaintextToNewActiveProfile() {
-        let profileA = makeProfile()
-        let profileB = makeProfile(baseURL: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k")
+        let profileA = TestHelpers.makeProfile()
+        let profileB = TestHelpers.makeProfile(baseURL: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k")
 
         // 模拟旧版本写入的明文及其归属。
-        let first = makeConfig()
+        let first = TestHelpers.makeConfig(defaults: defaults, secrets: secrets)
         first.upsertProfile(profileA)
         first.activeProfileID = profileA.id
         seedLegacyPlaintext(for: profileA)
@@ -141,7 +128,7 @@ final class SecretIsolationTests: XCTestCase {
         // 用户切到 B 后重启（钥匙串仍然不可用）
         first.upsertProfile(profileB)
         first.activeProfileID = profileB.id
-        let second = makeConfig()
+        let second = TestHelpers.makeConfig(defaults: defaults, secrets: secrets)
         second.migrateLegacyConfigIfNeeded()
 
         XCTAssertEqual(second.activeProfile?.id, profileB.id)
@@ -152,10 +139,10 @@ final class SecretIsolationTests: XCTestCase {
 
     /// 钥匙串恢复可用后，遗留明文迁入的必须是「归属配置」自己的条目
     func test_migrationMovesOwnedLegacyKeyIntoItsOwnProfile() {
-        let profileA = makeProfile()
-        let profileB = makeProfile(baseURL: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k")
+        let profileA = TestHelpers.makeProfile()
+        let profileB = TestHelpers.makeProfile(baseURL: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k")
 
-        let first = makeConfig()
+        let first = TestHelpers.makeConfig(defaults: defaults, secrets: secrets)
         first.upsertProfile(profileA)
         first.upsertProfile(profileB)
         first.activeProfileID = profileA.id
@@ -164,7 +151,7 @@ final class SecretIsolationTests: XCTestCase {
         // 重启只整理归属，用户主动操作后才迁移密钥。
         first.activeProfileID = profileB.id
         secrets.failSaves = false
-        let second = makeConfig()
+        let second = TestHelpers.makeConfig(defaults: defaults, secrets: secrets)
         second.migrateLegacyConfigIfNeeded()
         XCTAssertTrue(secrets.savedAccounts.isEmpty)
         XCTAssertTrue(secrets.interactiveReads.isEmpty)
@@ -181,8 +168,8 @@ final class SecretIsolationTests: XCTestCase {
 
     /// 归属配置被删除后，遗留存储必须一并清掉，不能变成无主值被下一个配置继承
     func test_deleteProfileClearsOwnedLegacyStorage() {
-        let profileA = makeProfile()
-        let config = makeConfig()
+        let profileA = TestHelpers.makeProfile()
+        let config = TestHelpers.makeConfig(defaults: defaults, secrets: secrets)
         config.upsertProfile(profileA)
         config.activeProfileID = profileA.id
         seedLegacyPlaintext(for: profileA)
@@ -197,8 +184,8 @@ final class SecretIsolationTests: XCTestCase {
 
     /// 归属配置的遗留密钥被清除后，不得复活
     func test_clearAPIKeyClearsOwnedLegacyStorage() {
-        let profile = makeProfile()
-        let config = makeConfig()
+        let profile = TestHelpers.makeProfile()
+        let config = TestHelpers.makeConfig(defaults: defaults, secrets: secrets)
         config.upsertProfile(profile)
         config.activeProfileID = profile.id
         seedLegacyPlaintext(for: profile)
@@ -217,13 +204,13 @@ final class SecretIsolationTests: XCTestCase {
     /// 首个配置出现时收编无主遗留明文（升级自旧版本），且只归给这一个配置
     func test_unownedLegacyKeyIsAdoptedByFirstProfileOnly() {
         defaults.set("sk-legacy-orphan", forKey: "apiKey")
-        let config = makeConfig()
+        let config = TestHelpers.makeConfig(defaults: defaults, secrets: secrets)
 
-        let profileA = makeProfile()
+        let profileA = TestHelpers.makeProfile()
         config.upsertProfile(profileA)
         XCTAssertEqual(config.effectiveAPIKey(for: profileA), "sk-legacy-orphan")
 
-        let profileB = makeProfile(baseURL: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k")
+        let profileB = TestHelpers.makeProfile(baseURL: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k")
         config.upsertProfile(profileB)
         XCTAssertEqual(config.effectiveAPIKey(for: profileB), "", "第二个配置不得共享无主遗留密钥")
     }
@@ -231,9 +218,9 @@ final class SecretIsolationTests: XCTestCase {
     /// 旧版本遗留的默认钥匙串 account（无 owner）同样只归首个/生效配置
     func test_legacyKeychainAccountIsOwnedNotGlobal() {
         secrets.storage["apiKey"] = "sk-legacy-keychain"
-        let config = makeConfig()
+        let config = TestHelpers.makeConfig(defaults: defaults, secrets: secrets)
 
-        let profileA = makeProfile()
+        let profileA = TestHelpers.makeProfile()
         config.upsertProfile(profileA)
         // upsert 只绑定归属。授权后迁入 A 自己的条目。
         XCTAssertEqual(config.effectiveAPIKey(for: profileA), "sk-legacy-keychain")
@@ -241,7 +228,7 @@ final class SecretIsolationTests: XCTestCase {
         XCTAssertTrue(config.authorizeAPIKey(for: profileA))
         XCTAssertNil(secrets.storage["apiKey"], "迁移后遗留 account 应清除")
 
-        let profileB = makeProfile(baseURL: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k")
+        let profileB = TestHelpers.makeProfile(baseURL: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k")
         config.upsertProfile(profileB)
         XCTAssertEqual(config.effectiveAPIKey(for: profileB), "")
     }
@@ -255,8 +242,8 @@ final class SecretIsolationTests: XCTestCase {
 
     /// 新增配置（无已存密钥）时，取到的密钥必须为空——设置页据此不发送任何 Authorization
     func test_newProfileDoesNotBorrowActiveProfileKey() {
-        let profileA = makeProfile()
-        let config = makeConfig()
+        let profileA = TestHelpers.makeProfile()
+        let config = TestHelpers.makeConfig(defaults: defaults, secrets: secrets)
         config.upsertProfile(profileA)
         config.activeProfileID = profileA.id
         config.setAPIKey("sk-aaaa-secret-a", for: profileA)

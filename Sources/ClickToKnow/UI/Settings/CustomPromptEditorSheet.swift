@@ -22,7 +22,7 @@ struct CustomPromptEditorSheet: View {
     private var isOverLimit: Bool { draft.count > AppConfig.customPromptLimit }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: CTKSpacing.l) {
             Text("自定义提示词")
                 .font(.headline)
             Text("作为额外要求附加在所选释义模板之后，不会替换模板。例如：面向初学者解释，多给一个例句。")
@@ -33,7 +33,7 @@ struct CustomPromptEditorSheet: View {
             TextEditor(text: $draft)
                 .font(.body)
                 .frame(height: 120)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
+                .overlay(RoundedRectangle(cornerRadius: CTKRadius.small).stroke(.quaternary))
 
             HStack(spacing: 10) {
                 Text("\(draft.count) / \(AppConfig.customPromptLimit)")
@@ -63,7 +63,8 @@ struct CustomPromptEditorSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 480)
+        // 与 API 配置 / 追问快捷词弹窗统一 520 宽
+        .frame(width: 520)
         .confirmationDialog(
             "清空自定义提示词？",
             isPresented: $confirmingClear

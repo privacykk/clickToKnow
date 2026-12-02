@@ -23,10 +23,15 @@ struct PrivacySettingsTabView: View {
     @State private var pending: Confirmation?
     /// 操作结果提示
     @State private var notice: String?
+    /// notice 是否为错误（错误红色，普通提示次要色；回收失败不能显示成灰色「已处理」）
+    @State private var noticeIsError = false
     /// 禁止取词列表的操作反馈（选中应用无法读取 Bundle ID 等）
     @State private var blacklistNotice: String?
 
-    /// 需要二次确认的操作。用一个枚举统一驱动确认框，避免多个 confirmationDialog 互相覆盖
+    /// 需要二次确认的操作。用一个枚举统一驱动确认框，避免多个 confirmationDialog 互相覆盖；
+    /// 标题 / 按钮文案 / 正文都收在枚举上，不再在视图里各写一遍 switch。
+    /// 正文要读历史库的实时数字，因此与视图同在主线程。
+    @MainActor
     private enum Confirmation: Identifiable {
         case clearAll
         case clearNonFavorites
@@ -35,7 +40,8 @@ struct PrivacySettingsTabView: View {
         case lowerRetention(Int)
         case removeBlockedApp(String)
 
-        var id: String {
+        /// 不依赖主线程状态，显式 nonisolated 以免 Identifiable 跨隔离
+        nonisolated var id: String {
             switch self {
             case .clearAll: return "clearAll"
             case .clearNonFavorites: return "clearNonFavorites"
@@ -43,6 +49,52 @@ struct PrivacySettingsTabView: View {
             case .reclaimSpace: return "reclaimSpace"
             case .lowerRetention(let limit): return "lower-\(limit)"
             case .removeBlockedApp(let id): return "removeBlocked-\(id)"
+            }
+        }
+
+        /// 确认框标题
+        var title: String {
+            switch self {
+            case .clearAll: return "清空全部历史记录？"
+            case .clearNonFavorites: return "只清理未收藏的记录？"
+            case .removeBackups: return "删除历史备份？"
+            case .reclaimSpace: return "回收磁盘空间？"
+            case .lowerRetention(let limit): return "把保留条数降到 \(limit) 条？"
+            case .removeBlockedApp(let id): return "移除禁止取词规则「\(AppBundleInfo.label(forBundleID: id).title)」？"
+            }
+        }
+
+        /// 破坏性按钮文案
+        var actionTitle: String {
+            switch self {
+            case .clearAll: return "清空全部记录"
+            case .clearNonFavorites: return "清理未收藏记录"
+            case .removeBackups: return "删除备份"
+            case .reclaimSpace: return "回收磁盘空间"
+            case .lowerRetention: return "立即清理并应用"
+            case .removeBlockedApp: return "移除规则"
+            }
+        }
+
+        /// 确认框正文：把「会删什么、不删什么」说清楚；数字由视图在弹出时实时传入
+        func message(recordCount: Int, favoriteCount: Int, backupBytes: Int64) -> String {
+            switch self {
+            case .clearAll:
+                return "将删除全部 \(recordCount) 条记录，收藏也会删除，无法恢复；已导出的文件不受影响。"
+                    + "迁移备份与损坏备份不会一起删除，可在「清理备份」里单独处理。"
+            case .clearNonFavorites:
+                return "将删除 \(recordCount - favoriteCount) 条未收藏记录，保留 \(favoriteCount) 条收藏。"
+            case .removeBackups:
+                return "将删除迁移备份与损坏备份（共 \(PrivacySettingsTabView.bytes(backupBytes))），"
+                    + "删除后无法再用它们恢复升级前的历史。不影响设置、密钥与导出文件。"
+            case .reclaimSpace:
+                return "记录不会变化，只是让数据库文件把空闲页归还给系统。数据量大时可能需要几秒，期间仍可正常查询。"
+            case .lowerRetention(let limit):
+                let deletable = HistoryStore.shared.trimPreview(for: limit)
+                return "将立即删除最旧的 \(deletable) 条未收藏记录；收藏不会被自动删除，"
+                    + "若收藏本身超过 \(limit) 条，记录总数会高于上限。"
+            case .removeBlockedApp:
+                return "移除后该应用将重新允许划词取词；如需恢复，可再次把它加入列表。"
             }
         }
     }
@@ -72,21 +124,26 @@ struct PrivacySettingsTabView: View {
         .onReceive(NotificationCenter.default.publisher(for: HistoryStore.didFailToSaveNotification)) { _ in
             if let error = HistoryStore.shared.lastSaveError {
                 notice = error
+                noticeIsError = true
                 refreshStats()
             }
         }
         .confirmationDialog(
-            confirmationTitle,
+            pending?.title ?? "",
             isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
             presenting: pending
         ) { action in
-            Button(confirmationActionTitle(action), role: .destructive) {
+            Button(action.actionTitle, role: .destructive) {
                 perform(action)
                 pending = nil
             }
             Button("取消", role: .cancel) { pending = nil }
         } message: { action in
-            Text(confirmationMessage(action))
+            Text(action.message(
+                recordCount: stats?.recordCount ?? HistoryStore.shared.entries.count,
+                favoriteCount: HistoryStore.shared.entries.filter(\.isFavorite).count,
+                backupBytes: stats?.backupBytes ?? 0
+            ))
         }
     }
 
@@ -135,7 +192,7 @@ struct PrivacySettingsTabView: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
 
-            HStack(spacing: 12) {
+            HStack(spacing: CTKSpacing.l) {
                 Button("清空历史记录…", role: .destructive) { pending = .clearAll }
                     .destructiveActionStyle()
                     .disabled((stats?.recordCount ?? 0) == 0)
@@ -143,7 +200,7 @@ struct PrivacySettingsTabView: View {
                     .neutralActionStyle()
                     .disabled((stats?.recordCount ?? 0) == 0)
             }
-            HStack(spacing: 12) {
+            HStack(spacing: CTKSpacing.l) {
                 Button("在 Finder 中显示") {
                     NSWorkspace.shared.activateFileViewerSelecting([HistoryStore.shared.files.directory])
                 }
@@ -160,8 +217,9 @@ struct PrivacySettingsTabView: View {
                 .foregroundStyle(.secondary)
             if let notice {
                 Text(notice)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.footnote)
+                    .foregroundStyle(noticeIsError ? Color.red : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -189,6 +247,7 @@ struct PrivacySettingsTabView: View {
         notice = removed > 0
             ? "已改为保留 \(limit) 条，清理了 \(removed) 条最旧的未收藏记录"
             : "已改为保留 \(limit) 条"
+        noticeIsError = false
     }
 
     private func refreshStats() {
@@ -196,53 +255,7 @@ struct PrivacySettingsTabView: View {
         retention = config.historyRetentionLimit
     }
 
-    // MARK: - 确认框文案与执行
-
-    private var confirmationTitle: String {
-        switch pending {
-        case .clearAll: return "清空全部历史记录？"
-        case .clearNonFavorites: return "只清理未收藏的记录？"
-        case .removeBackups: return "删除历史备份？"
-        case .reclaimSpace: return "回收磁盘空间？"
-        case .lowerRetention(let limit): return "把保留条数降到 \(limit) 条？"
-        case .removeBlockedApp(let id): return "移除禁止取词规则「\(AppBundleInfo.label(forBundleID: id).title)」？"
-        case .none: return ""
-        }
-    }
-
-    private func confirmationActionTitle(_ confirmation: Confirmation) -> String {
-        switch confirmation {
-        case .clearAll: return "清空全部记录"
-        case .clearNonFavorites: return "清理未收藏记录"
-        case .removeBackups: return "删除备份"
-        case .reclaimSpace: return "回收磁盘空间"
-        case .lowerRetention: return "立即清理并应用"
-        case .removeBlockedApp: return "移除规则"
-        }
-    }
-
-    private func confirmationMessage(_ confirmation: Confirmation) -> String {
-        let count = stats?.recordCount ?? HistoryStore.shared.entries.count
-        switch confirmation {
-        case .clearAll:
-            return "将删除全部 \(count) 条记录，收藏也会删除，无法恢复；已导出的文件不受影响。"
-                + "迁移备份与损坏备份不会一起删除，可在「清理备份」里单独处理。"
-        case .clearNonFavorites:
-            let favorites = HistoryStore.shared.entries.filter(\.isFavorite).count
-            return "将删除 \(count - favorites) 条未收藏记录，保留 \(favorites) 条收藏。"
-        case .removeBackups:
-            return "将删除迁移备份与损坏备份（共 \(Self.bytes(stats?.backupBytes ?? 0))），"
-                + "删除后无法再用它们恢复升级前的历史。不影响设置、密钥与导出文件。"
-        case .reclaimSpace:
-            return "记录不会变化，只是让数据库文件把空闲页归还给系统。数据量大时可能需要几秒，期间仍可正常查询。"
-        case .lowerRetention(let limit):
-            let deleatable = HistoryStore.shared.trimPreview(for: limit)
-            return "将立即删除最旧的 \(deleatable) 条未收藏记录；收藏不会被自动删除，"
-                + "若收藏本身超过 \(limit) 条，记录总数会高于上限。"
-        case .removeBlockedApp:
-            return "移除后该应用将重新允许划词取词；如需恢复，可再次把它加入列表。"
-        }
-    }
+    // MARK: - 确认框执行（标题 / 按钮文案 / 正文见 Confirmation）
 
     private func perform(_ confirmation: Confirmation) {
         switch confirmation {
@@ -250,25 +263,31 @@ struct PrivacySettingsTabView: View {
             let count = stats?.recordCount ?? 0
             HistoryStore.shared.removeAll()
             notice = "已清空 \(count) 条记录"
+            noticeIsError = false
             refreshStats()
         case .clearNonFavorites:
             let removed = HistoryStore.shared.removeNonFavorites()
             notice = "已清理 \(removed) 条未收藏记录"
+            noticeIsError = false
             refreshStats()
         case .removeBackups:
             let freed = HistoryStore.shared.removeBackups()
             notice = "已删除备份，释放 \(Self.bytes(freed))"
+            noticeIsError = false
             refreshStats()
         case .reclaimSpace:
             notice = "正在回收磁盘空间…"
+            noticeIsError = false
             HistoryStore.shared.reclaimDiskSpace { result in
                 switch result {
                 case .success(let updated):
                     stats = updated
                     notice = "已回收磁盘空间，当前占用 \(Self.bytes(updated.databaseBytes))"
+                    noticeIsError = false
                 case .failure(let error):
                     // 失败要如实说明「没有释放」，不能显示成已清理
                     notice = "回收失败：\(error.localizedDescription)"
+                    noticeIsError = true
                     refreshStats()
                 }
             }
@@ -303,7 +322,7 @@ struct PrivacySettingsTabView: View {
                         .controlSize(.small)
                         .accessibilityLabel("移除 \(label.title)")
                 } label: {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: CTKSpacing.xs) {
                         Text(label.title)
                         if let subtitle = label.subtitle {
                             Text(subtitle)

@@ -9,31 +9,19 @@ import Security
 /// 真实钥匙串不可在单测触碰，这里覆盖纯函数编解码与 AppConfig 层的一键授权语义
 /// （密钥存储注入 InMemorySecretStore）。
 final class KeychainBundleTests: XCTestCase {
-    private var suiteName: String!
-    private var defaults: UserDefaults!
+    private var suite: TestHelpers.IsolatedDefaults!
+    private var defaults: UserDefaults { suite.defaults }
     private var secrets: TestHelpers.InMemorySecretStore!
 
     override func setUp() {
         super.setUp()
-        suiteName = "ctk-bundle-test-\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suiteName)
+        suite = TestHelpers.makeIsolatedSuite(prefix: "ctk-bundle-test")
         secrets = TestHelpers.InMemorySecretStore()
     }
 
     override func tearDown() {
-        defaults.removePersistentDomain(forName: suiteName)
+        suite.cleanUp()
         super.tearDown()
-    }
-
-    private func makeConfig() -> AppConfig {
-        AppConfig(defaults: defaults, secrets: secrets)
-    }
-
-    private func makeProfile(
-        baseURL: String = "https://api.deepseek.com",
-        model: String = "deepseek-chat"
-    ) -> APIProfile {
-        APIProfile(apiProtocol: .openAICompatible, baseURL: baseURL, model: model)
     }
 
     // MARK: - 聚合包编解码（纯函数）
@@ -102,9 +90,9 @@ final class KeychainBundleTests: XCTestCase {
 
     /// 多个配置都被锁住时，一键授权后全部恢复可用，且广播配置变更
     func test_authorizeAllUnlocksEveryProfileAndBroadcasts() {
-        let config = makeConfig()
-        let profileA = config.upsertProfile(makeProfile())
-        let profileB = config.upsertProfile(makeProfile(baseURL: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k"))
+        let config = TestHelpers.makeConfig(defaults: defaults, secrets: secrets)
+        let profileA = config.upsertProfile(TestHelpers.makeProfile())
+        let profileB = config.upsertProfile(TestHelpers.makeProfile(baseURL: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k"))
         let accountA = AppConfig.keychainAccount(for: profileA.id)
         let accountB = AppConfig.keychainAccount(for: profileB.id)
         secrets.storage[accountA] = "sk-aaaa-secret-a"
@@ -132,8 +120,8 @@ final class KeychainBundleTests: XCTestCase {
 
     /// 用户拒绝授权时如实返回失败，状态保持「需要授权」，不得静默吞掉
     func test_authorizeAllReportsFailureWhenDenied() {
-        let config = makeConfig()
-        let profile = config.upsertProfile(makeProfile())
+        let config = TestHelpers.makeConfig(defaults: defaults, secrets: secrets)
+        let profile = config.upsertProfile(TestHelpers.makeProfile())
         let account = AppConfig.keychainAccount(for: profile.id)
         secrets.storage[account] = "sk-locked"
         secrets.lockedAccounts = [account]
@@ -145,17 +133,17 @@ final class KeychainBundleTests: XCTestCase {
 
     /// 从未存过密钥的配置不算授权失败（它们本就没有条目可授权）
     func test_authorizeAllSucceedsWhenNoKeysStored() {
-        let config = makeConfig()
-        let profile = config.upsertProfile(makeProfile())
+        let config = TestHelpers.makeConfig(defaults: defaults, secrets: secrets)
+        let profile = config.upsertProfile(TestHelpers.makeProfile())
         XCTAssertTrue(config.authorizeAllAPIKeys())
         XCTAssertEqual(config.storedKeySource(for: profile), .none)
     }
 
     /// 一键授权不得改动密钥归属：B 的密钥仍只属于 B
     func test_authorizeAllKeepsKeyIsolation() {
-        let config = makeConfig()
-        let profileA = config.upsertProfile(makeProfile())
-        let profileB = config.upsertProfile(makeProfile(baseURL: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k"))
+        let config = TestHelpers.makeConfig(defaults: defaults, secrets: secrets)
+        let profileA = config.upsertProfile(TestHelpers.makeProfile())
+        let profileB = config.upsertProfile(TestHelpers.makeProfile(baseURL: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k"))
         secrets.storage[AppConfig.keychainAccount(for: profileA.id)] = "sk-aaaa-secret-a"
         // B 没有密钥：授权后也不得借用 A 的
         XCTAssertTrue(config.authorizeAllAPIKeys())

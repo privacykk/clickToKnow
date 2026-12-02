@@ -2,8 +2,8 @@ import XCTest
 
 @testable import ClickToKnow
 
-/// hasLLMConfig 的判定逻辑（isLLMReady 纯函数版）：覆盖「Ollama 免密钥预设空密钥可用」这一回归点——
-/// 历史上 hasLLMConfig 强制 apiKey 非空，导致 Ollama 预设静默回落系统词典。
+/// LLM 可用性判定（isLLMReady / llmStatus 纯函数版）：覆盖「Ollama 免密钥预设空密钥可用」这一回归点——
+/// 历史上旧判定强制 apiKey 非空，导致 Ollama 预设静默回落系统词典。
 final class AppConfigLLMReadyTests: XCTestCase {
     private let ollamaURL = "http://localhost:11434/v1"
     private let deepseekURL = "https://api.deepseek.com"
@@ -72,7 +72,7 @@ final class AppConfigLLMReadyTests: XCTestCase {
         )
     }
 
-    /// 密钥可选预设（Ollama 本地）空密钥也视为就绪，与 hasLLMConfig 口径一致
+    /// 密钥可选预设（Ollama 本地）空密钥也视为就绪，与 isLLMReady 口径一致
     func test_status_ollamaWithoutKey_isReady() {
         XCTAssertEqual(AppConfig.llmStatus(baseURL: ollamaURL, apiKey: "", model: "qwen2.5"), .ready)
     }

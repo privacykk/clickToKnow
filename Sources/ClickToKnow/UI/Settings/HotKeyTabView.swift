@@ -20,7 +20,7 @@ struct HotKeyTabView: View {
             Section("当前绑定") {
                 HStack(spacing: 10) {
                     Text(statusModel.hotKeyBinding.displayString)
-                        .font(.system(size: 22, weight: .semibold, design: .rounded))
+                        .font(.system(size: CTKFont.hotkeyLarge, weight: .semibold, design: .rounded))
                     StatusBadge(
                         level: statusModel.hotKeyPaused
                             ? .warn
@@ -65,14 +65,10 @@ struct HotKeyTabView: View {
                 .frame(height: 34)
 
                 if let pendingBinding {
+                    // 与当前绑定相同时只靠按钮的「已生效」禁用态表达，不再另加一行重复提示
                     HStack(spacing: 10) {
                         Text("待应用：\(pendingBinding.displayString)")
                             .font(.system(size: 16, weight: .semibold, design: .rounded))
-                        if pendingBinding == statusModel.hotKeyBinding {
-                            Text("与当前绑定相同")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
                         Spacer()
                         Button("取消") {
                             self.pendingBinding = nil
