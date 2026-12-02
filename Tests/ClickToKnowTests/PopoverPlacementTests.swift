@@ -118,22 +118,31 @@ final class PopoverPlacementTests: XCTestCase {
     }
 }
 
-/// 词条标题行文案（纯函数）：词条 + 来源徽标，字号字重分层保证扫读性。
+/// 词条标题行文案（纯函数）：词条半粗体 + 来源徽标胶囊，字号字重分层保证扫读性。
 final class PopoverHeaderTests: XCTestCase {
-    /// LLM 结果：词条半粗体在前，来源徽标小字在后
-    func testLLMHeaderComposesTermAndBadge() {
-        let text = PopoverHeader.attributed(term: "helm", source: .llm)
-        XCTAssertEqual(text.string, "helm  ·  LLM")
-        let termFont = text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
-        XCTAssertEqual(termFont, NSFont.systemFont(ofSize: 15, weight: .semibold))
-        let badgeFont = text.attribute(.font, at: text.length - 1, effectiveRange: nil) as? NSFont
-        XCTAssertEqual(badgeFont?.pointSize, 11)
+    /// 词条字体：15pt 半粗体，徽标字体 11pt，两者分层
+    func testTermAndBadgeFontsAreLayered() {
+        XCTAssertEqual(PopoverHeader.termFont, NSFont.systemFont(ofSize: 15, weight: .semibold))
+        XCTAssertEqual(PopoverHeader.badgeFont, NSFont.systemFont(ofSize: 11))
+        XCTAssertEqual(PopoverHeader.badgeFontSize, 11)
     }
 
-    /// 系统词典兜底结果：徽标区分来源，避免把词典释义误当 LLM 输出
-    func testDictionaryHeaderBadge() {
-        let text = PopoverHeader.attributed(term: "逾期费用", source: .systemDictionary)
-        XCTAssertEqual(text.string, "逾期费用  ·  系统词典")
+    /// LLM 结果：徽标文案为「LLM」，胶囊宽度 = 文字实测宽度 + 左右内边距
+    func testLLMBadgeTextAndSize() {
+        XCTAssertEqual(PopoverHeader.badgeText(for: .llm), "LLM")
+        let size = PopoverHeader.badgeSize(for: .llm)
+        let textWidth = NSAttributedString(string: "LLM", attributes: [.font: PopoverHeader.badgeFont]).size().width
+        XCTAssertEqual(size.width, ceil(textWidth) + PopoverHeader.badgeHorizontalPadding * 2, accuracy: 0.01)
+        XCTAssertGreaterThan(size.width, textWidth)
+    }
+
+    /// 系统词典兜底结果：徽标区分来源，避免把词典释义误当 LLM 输出；文案更长胶囊应更宽
+    func testDictionaryBadgeDiffersFromLLM() {
+        XCTAssertEqual(PopoverHeader.badgeText(for: .systemDictionary), "系统词典")
+        XCTAssertGreaterThan(
+            PopoverHeader.badgeSize(for: .systemDictionary).width,
+            PopoverHeader.badgeSize(for: .llm).width
+        )
     }
 }
 

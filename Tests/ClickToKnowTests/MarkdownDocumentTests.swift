@@ -52,12 +52,53 @@ final class MarkdownDocumentTests: XCTestCase {
         XCTAssertTrue(MarkdownDocument.parse("   \n\n").blocks.isEmpty)
     }
 
-    /// 表格不支持：必须按段落原样保留，不能静默丢行（这就是明确的支持边界）
-    func test_tableFallsBackToParagraphWithoutLosingContent() {
-        let blocks = MarkdownDocument.parse("| 列 A | 列 B |\n| --- | --- |\n| 1 | 2 |").blocks
-        XCTAssertEqual(blocks.count, 3)
-        XCTAssertEqual(blocks[0], .paragraph("| 列 A | 列 B |"))
-        XCTAssertEqual(blocks[2], .paragraph("| 1 | 2 |"))
+    /// 表格：表头 + 分隔行 + 数据行收成一个表格块，分隔行被吞掉、不对用户显示
+    func test_parsesTableWithSeparator() {
+        let blocks = MarkdownDocument.parse("| 列 A | 列 B |\n| --- | :---: |\n| 1 | 2 |\n| 3 |").blocks
+        XCTAssertEqual(blocks, [
+            .table(header: ["列 A", "列 B"], rows: [["1", "2"], ["3"]]),
+        ])
+    }
+
+    /// 流式半截表格：表头先到（分隔行还没到）也要立刻认成表格，
+    /// 不能先把原始竖线糊在屏幕上；分隔行随后到达时被跳过，只追加数据行。
+    func test_parsesStreamingPartialTable() {
+        XCTAssertEqual(MarkdownDocument.parse("| 阶段 | 时间 |").blocks, [
+            .table(header: ["阶段", "时间"], rows: []),
+        ])
+        XCTAssertEqual(MarkdownDocument.parse("| 阶段 | 时间 |\n| --- | --- |").blocks, [
+            .table(header: ["阶段", "时间"], rows: []),
+        ])
+        XCTAssertEqual(MarkdownDocument.parse("| 阶段 | 时间 |\n| --- | --- |\n| 解析 | 今天 |").blocks, [
+            .table(header: ["阶段", "时间"], rows: [["解析", "今天"]]),
+        ])
+    }
+
+    /// 没有分隔行、也不以 `|` 开头的正文不算表格：
+    /// 系统词典的 "helm | /hɛlm/ | 舵" 必须原样保留（单竖线更像正文标点）。
+    func test_pipeTextWithoutTableSignalStaysParagraph() {
+        XCTAssertEqual(
+            MarkdownDocument.parse("helm | /hɛlm/ | 舵").blocks,
+            [.paragraph("helm | /hɛlm/ | 舵")]
+        )
+        // 有分隔行仍然认表格（列名不以竖线开头也合法）
+        XCTAssertEqual(MarkdownDocument.parse("列 A | 列 B\n--- | ---\n1 | 2").blocks, [
+            .table(header: ["列 A", "列 B"], rows: [["1", "2"]]),
+        ])
+    }
+
+    /// 表格走 NSTextTable 排版：单元格内容保留，分隔行与竖线不进正文
+    func test_rendererBuildsTextTable() {
+        let rendered = MarkdownRenderer.render("| 阶段 | 时间 |\n| --- | --- |\n| 解析 | 今天 |")
+        XCTAssertTrue(rendered.string.contains("阶段"))
+        XCTAssertTrue(rendered.string.contains("解析"))
+        XCTAssertFalse(rendered.string.contains("---"))
+        XCTAssertFalse(rendered.string.contains("|"))
+        var hasTableBlock = false
+        rendered.enumerateAttribute(.paragraphStyle, in: NSRange(location: 0, length: rendered.length)) { value, _, _ in
+            if let style = value as? NSParagraphStyle, !style.textBlocks.isEmpty { hasTableBlock = true }
+        }
+        XCTAssertTrue(hasTableBlock, "表格单元应带 NSTextTableBlock 段落属性")
     }
 
     /// `#xxx`（无空格）不是标题；`#######`（7 级）也不认

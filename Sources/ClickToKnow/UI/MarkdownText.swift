@@ -57,15 +57,53 @@ struct MarkdownText: View {
                     .padding(10)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: CTKRadius.small))
         case .divider:
             Divider()
+        case .table(let header, let rows):
+            table(header: header, rows: rows)
         case .paragraph(let text):
             inline(text)
                 .font(.callout)
                 .lineSpacing(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    /// 表格：`Grid` 自动分列，表头半粗 + 一条分隔线。列数以表头为准，短行补空单元，
+    /// 与 AppKit 侧的 `MarkdownRenderer` 保持同一套结构（流式半截表格也能立住）。
+    private func table(header: [String], rows: [[String]]) -> some View {
+        let columnCount = max(header.count, rows.map(\.count).max() ?? 0)
+        return Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
+            GridRow {
+                ForEach(0..<columnCount, id: \.self) { column in
+                    inline(cell(header, column))
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            Rectangle()
+                .fill(Color.primary.opacity(0.12))
+                .frame(height: 1)
+                .gridCellColumns(max(columnCount, 1))
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                GridRow {
+                    ForEach(0..<columnCount, id: \.self) { column in
+                        inline(cell(row, column))
+                            .font(.caption)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: CTKRadius.small))
+    }
+
+    /// 取单元文字：行少于表头时补空串，避免数组越界
+    private func cell(_ cells: [String], _ column: Int) -> String {
+        cells.indices.contains(column) ? cells[column] : ""
     }
 
     /// 标题字号随层级递减，一级最醒目

@@ -3,11 +3,11 @@ import AppKit
 /// Markdown → NSAttributedString，用于弹窗 NSTextView。
 ///
 /// 结构解析统一走 `MarkdownDocument`（与历史详情的 SwiftUI 版共用），这里只负责排版：
-/// 标题按层级放大加粗、列表加项目符号、引用加竖线并转次要色、代码块等宽、分隔线画横线，
-/// 行内支持加粗 / 行内代码 / 链接。表格不做排版（见 `MarkdownDocument` 的支持边界）。
+/// 标题按层级放大加粗、列表加项目符号、引用加竖线并转次要色、代码块等宽、分隔线画横线、
+/// 表格用 `NSTextTable` 排成带细边框的网格，行内支持加粗 / 行内代码 / 链接。
 enum MarkdownRenderer {
-    /// 正文基准字号
-    static let fontSize: CGFloat = 14
+    /// 正文基准字号（取统一 token，弹窗正文与输入框同号）
+    static let fontSize: CGFloat = CTKFont.body
 
     /// 逐块转换；颜色全部用动态系统色，自动适配亮暗外观
     static func render(_ markdown: String) -> NSAttributedString {
@@ -52,12 +52,80 @@ enum MarkdownRenderer {
         case .code(let code):
             return NSAttributedString(string: code, attributes: attributes(font: codeFont, color: NSColor.labelColor))
         case .divider:
-            return NSAttributedString(string: "─────", attributes: attributes(
-                font: bodyFont, color: NSColor.tertiaryLabelColor
-            ))
+            return divider()
         case .paragraph(let text):
             return inline(text, font: bodyFont, color: NSColor.labelColor)
+        case .table(let header, let rows):
+            return table(header: header, rows: rows)
         }
+    }
+
+    /// 表格：`NSTextTable` 自动分列 + collapsed 边框画成网格，表头加粗。
+    /// 每个单元是一个带 `NSTextTableBlock` 的段落，单元内仍走行内渲染（粗体 / 行内代码 / 链接）。
+    /// 短行补空单元、单元格数固定按表头列数，流式半截表格也不会错位。
+    private static func table(header: [String], rows: [[String]]) -> NSAttributedString {
+        let columnCount = max(header.count, rows.map(\.count).max() ?? 0)
+        guard columnCount > 0 else { return NSAttributedString() }
+
+        let table = NSTextTable()
+        table.numberOfColumns = columnCount
+        table.layoutAlgorithm = .automatic
+        table.collapsesBorders = true
+        table.hidesEmptyCells = false
+
+        let output = NSMutableAttributedString()
+        let allRows = [header] + rows
+
+        for (rowIndex, cells) in allRows.enumerated() {
+            let isHeader = rowIndex == 0
+            let font = isHeader ? NSFont.boldSystemFont(ofSize: fontSize) : bodyFont
+            for column in 0..<columnCount {
+                let block = NSTextTableBlock(
+                    table: table, startingRow: rowIndex, rowSpan: 1,
+                    startingColumn: column, columnSpan: 1
+                )
+                block.setBorderColor(.separatorColor)
+                // 显式 absolute：默认宽度类型依赖上下文，边框 / 内边距必须按点数固定
+                block.setWidth(0.5, type: .absolute, for: .border)
+                block.setWidth(4, type: .absolute, for: .padding)
+
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.textBlocks = [block]
+                paragraph.lineBreakMode = .byWordWrapping
+
+                let text = cells.indices.contains(column) ? cells[column] : ""
+                let cell = NSMutableAttributedString(
+                    attributedString: inline(text, font: font, color: NSColor.labelColor)
+                )
+                if cell.length == 0 {
+                    cell.append(NSAttributedString(
+                        string: " ", attributes: attributes(font: font, color: NSColor.labelColor)
+                    ))
+                }
+                // 最后一个单元不补换行：多出来的空段落会撑高表格底部
+                let isLastCell = rowIndex == allRows.count - 1 && column == columnCount - 1
+                if !isLastCell {
+                    cell.append(NSAttributedString(
+                        string: "\n", attributes: attributes(font: font, color: NSColor.labelColor)
+                    ))
+                }
+                // 段落样式必须覆盖含结尾换行的整个单元范围，否则换行会另起一个无表格块的段落
+                cell.addAttribute(
+                    .paragraphStyle, value: paragraph,
+                    range: NSRange(location: 0, length: cell.length)
+                )
+                output.append(cell)
+            }
+        }
+        return output
+    }
+
+    /// 分隔线：`NSTextAttachment` 自绘一条 1pt `separatorColor` 细线，宽度跟随排版时拿到的行片段宽度
+    /// （见 `DividerAttachmentCell`），不再是固定 5 个「─」字符——短内容时拖不满一行、长内容时又像正文。
+    private static func divider() -> NSAttributedString {
+        let attachment = NSTextAttachment()
+        attachment.attachmentCell = DividerAttachmentCell(imageCell: nil)
+        return NSAttributedString(attachment: attachment)
     }
 
     /// 行内片段：普通 / 加粗 / 行内代码 / 链接
@@ -99,4 +167,49 @@ enum MarkdownRenderer {
     private static func attributes(font: NSFont, color: NSColor) -> [NSAttributedString.Key: Any] {
         [.font: font, .foregroundColor: color]
     }
+}
+
+/// 分隔线附件单元：字形本身只占 1pt 宽（不撑开行），绘制时按排版器给出的行片段宽度画满一整行。
+/// `attachmentBounds(for:proposedLineFragment:…)` 拿到的 proposedLineFragment 就是当前文本容器的
+/// 可用宽度，因此线宽随弹窗宽度自适应；行高保持正文行高，分隔线在前后段落之间留出呼吸感。
+private final class DividerAttachmentCell: NSTextAttachmentCell {
+    /// 与正文行等高的占位高度，线本身只画 1pt 并垂直居中
+    private static let lineHeight: CGFloat = MarkdownRenderer.fontSize + 3
+    /// 线宽（1pt 细线）
+    private static let lineWidth: CGFloat = 1
+
+    override init(imageCell image: NSImage?) {
+        // 真实线宽在 attachmentBounds 中按容器宽度决定，这里不需要占位图
+        super.init(imageCell: nil)
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    /// 字形尺寸：只占 1pt 宽、正文行高，不撑开行；线宽由 attachmentBounds 决定
+    override func cellSize() -> NSSize {
+        NSSize(width: 1, height: Self.lineHeight)
+    }
+
+    /// 返回绘制矩形：宽 = 行片段宽（即容器可用宽度），高 = 正文行高。
+    /// 这是 NSTextAttachmentCellProtocol 的可选实现，排版器据此决定分隔线的实际绘制框；
+    /// 需显式 @objc 才能被 AppKit 排版器按选择器派发到（否则回落基类默认实现）
+    @objc func attachmentBounds(
+        for textContainer: NSTextContainer?,
+        proposedLineFragment lineFrag: NSRect,
+        glyphPosition position: NSPoint,
+        characterIndex charIndex: Int
+    ) -> NSRect {
+        NSRect(x: 0, y: 0, width: max(lineFrag.width, 1), height: Self.lineHeight)
+    }
+
+    /// 绘制：1pt `separatorColor` 水平细线，垂直居中于单元
+    override func draw(withFrame cellFrame: NSRect, in controlView: NSView?) {
+        let lineY = cellFrame.midY - Self.lineWidth / 2
+        NSColor.separatorColor.setFill()
+        NSRect(x: cellFrame.minX, y: lineY, width: cellFrame.width, height: Self.lineWidth).fill()
+    }
+
+    /// 分隔线无交互，不参与点击 / 鼠标跟踪
+    override func wantsToTrackMouse() -> Bool { false }
 }
