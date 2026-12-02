@@ -10,6 +10,7 @@
 # 辅助功能授权与签名：系统按「代码签名要求」记录 TCC 授权，ad-hoc 的要求就是二进制 cdhash，
 # 每次重新打包都会让列表里的旧授权失效（表现为「列表里有、却显示未授权」）。
 # 一次性执行 ./Scripts/make_signing_cert.sh 生成固定证书后，覆盖安装不再丢授权。
+# 钥匙串密钥是另一套机制（按 cdhash 分区），固定证书无法免除，详见脚本末尾提示。
 #
 # 可用环境变量：
 #   APP_NAME        默认 ClickToKnow
@@ -213,5 +214,7 @@ elif [ "$IS_LOCAL_SIGNING" = "1" ]; then
     cat <<EOF
     已使用本机固定签名身份「${LOCAL_SIGN_IDENTITY}」：覆盖安装后辅助功能授权仍然有效。
     该证书只在本机受信任，分发给他人仍需「仍要打开」放行（或改用 Developer ID 公证分发）。
+    注意：钥匙串里的 API 密钥仍需在覆盖安装后授权一次（选「始终允许」）——系统按二进制 cdhash
+    划分钥匙串访问分区，自签名证书没有 Team ID 无法免除；Developer ID 证书可根治。
 EOF
 fi

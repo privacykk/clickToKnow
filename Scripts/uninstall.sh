@@ -22,7 +22,8 @@
 #   KEYCHAIN_SERVICE  默认 ClickToKnow（KeychainSecretStore.swift）
 #
 # 无法脚本化的残留（脚本会明确列出，不会假装清理干净）：
-#   辅助功能 TCC 授权条目、SMAppService 开机自启注册（无公开 CLI，sfltool dumpbtm 需 root）。
+#   SMAppService 开机自启注册（无公开 CLI，sfltool dumpbtm 需 root）。
+#   辅助功能 TCC 授权条目会在删除 .app 之前用 tccutil reset 尝试重置，失败时列入残留清单。
 set -euo pipefail
 
 APP_NAME="${APP_NAME:-ClickToKnow}"
@@ -94,7 +95,7 @@ RESIDUALS=()
 add_residual() { RESIDUALS[${#RESIDUALS[@]}]="$1"; }
 
 if [ "$DRY_RUN" = "1" ]; then
-    echo "== 预演模式（--dry-run）：不会调用 security 写操作、不会 delete defaults、不会删除任何文件"
+    echo "== 预演模式（--dry-run）：不会调用 security 写操作、不会重置辅助功能授权、不会 delete defaults、不会删除任何文件"
     echo
 else
     echo "== 开始卸载 ${APP_NAME}（默认保留历史数据库与 .env；加 --purge 才彻底删除）"
@@ -312,6 +313,17 @@ add_residual "登录项：系统设置 → 通用 → 登录项与扩展 → 若
 # ---------- 6/8 删 .app ----------
 
 say "6/8 删除应用本体"
+# 辅助功能授权条目要在删除 .app 之前重置：tccutil 按 bundle id 定位条目，应用一旦被删
+# LaunchServices 可能不再认识该 id，届时就只能去系统设置里手动移除。
+# tccutil 失败（旧系统无此子命令 / 条目不存在）只提示不阻断，不能让 set -e 中断后续清理。
+if [ "$DRY_RUN" = "1" ]; then
+    print_cmd tccutil reset Accessibility "$BUNDLE_ID"
+    note "（dry-run：不会真正重置辅助功能授权条目）"
+elif tccutil reset Accessibility "$BUNDLE_ID" >/dev/null 2>&1; then
+    note "已重置辅助功能授权条目：$BUNDLE_ID"
+else
+    note "tccutil reset 未成功（系统可能不支持按 bundle 重置），若辅助功能列表仍有残留请手动移除"
+fi
 if [ -n "$APP" ]; then
     run rm -rf "$APP"
     if [ "$DRY_RUN" = "1" ]; then
@@ -361,7 +373,7 @@ fi
 # ---------- 8/8 收尾 ----------
 
 say "8/8 收尾"
-add_residual "辅助功能授权：系统设置 → 隐私与安全 → 辅助功能，移除残留的 ${APP_NAME} 条目（TCC 数据库受 SIP 保护，无法脚本化删除；不删也无害，重装时会重新匹配）"
+add_residual "辅助功能授权：已尝试重置辅助功能授权条目（tccutil reset Accessibility ${BUNDLE_ID}）；若系统设置 → 隐私与安全 → 辅助功能 中仍列有 ${APP_NAME}，请手动移除"
 
 if [ "$DRY_RUN" = "1" ]; then
     echo
