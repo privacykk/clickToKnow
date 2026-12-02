@@ -158,7 +158,6 @@ final class HistoryDatabase: @unchecked Sendable {
     // MARK: - 写入
 
     /// 追加一条记录并裁剪到上限（同一事务）。返回被自动淘汰的记录 id，供内存镜像同步。
-    /// 淘汰规则与旧版一致：优先最旧的非收藏；收藏本身超限时才动收藏里最旧的。
     @discardableResult
     func insert(_ entry: HistoryEntry, limit: Int) throws -> [HistoryEntry.ID] {
         try withHandle { handle in
@@ -178,20 +177,7 @@ final class HistoryDatabase: @unchecked Sendable {
                 try bindOptional(handle, statement, 8, entry.fingerprint)
                 try step(handle, statement)
 
-                let total = Int(try scalar(handle, sql: "SELECT COUNT(*) FROM history"))
-                let excess = total - max(limit, 1)
-                guard excess > 0 else { return [] }
-                var removed: [HistoryEntry.ID] = []
-                let evictable = try oldest(handle, limit: excess, onlyNonFavorites: true)
-                removed += evictable.map(\.id)
-                try deleteSequences(handle, evictable.map(\.seq))
-                let remaining = excess - evictable.count
-                if remaining > 0 {
-                    let favorites = try oldest(handle, limit: remaining, onlyNonFavorites: false)
-                    removed += favorites.map(\.id)
-                    try deleteSequences(handle, favorites.map(\.seq))
-                }
-                return removed
+                return try evictOverflow(handle, limit: limit)
             }
         }
     }
@@ -202,22 +188,28 @@ final class HistoryDatabase: @unchecked Sendable {
     func trim(to limit: Int) throws -> [HistoryEntry.ID] {
         try withHandle { handle in
             try transaction(handle) {
-                let total = Int(try scalar(handle, sql: "SELECT COUNT(*) FROM history"))
-                let excess = total - max(limit, 1)
-                guard excess > 0 else { return [] }
-                var removed: [HistoryEntry.ID] = []
-                let evictable = try oldest(handle, limit: excess, onlyNonFavorites: true)
-                removed += evictable.map(\.id)
-                try deleteSequences(handle, evictable.map(\.seq))
-                let remaining = excess - evictable.count
-                if remaining > 0 {
-                    let favorites = try oldest(handle, limit: remaining, onlyNonFavorites: false)
-                    removed += favorites.map(\.id)
-                    try deleteSequences(handle, favorites.map(\.seq))
-                }
-                return removed
+                try evictOverflow(handle, limit: limit)
             }
         }
+    }
+
+    /// 超出上限时删最旧：优先最旧的非收藏；收藏本身超限时才动收藏里最旧的。
+    /// 返回被删除的记录 id。须在调用方事务内执行，与触发裁剪的写入同一事务提交。
+    private func evictOverflow(_ handle: OpaquePointer, limit: Int) throws -> [HistoryEntry.ID] {
+        let total = Int(try scalar(handle, sql: "SELECT COUNT(*) FROM history"))
+        let excess = total - max(limit, 1)
+        guard excess > 0 else { return [] }
+        var removed: [HistoryEntry.ID] = []
+        let evictable = try oldest(handle, limit: excess, onlyNonFavorites: true)
+        removed += evictable.map(\.id)
+        try deleteSequences(handle, evictable.map(\.seq))
+        let remaining = excess - evictable.count
+        if remaining > 0 {
+            let favorites = try oldest(handle, limit: remaining, onlyNonFavorites: false)
+            removed += favorites.map(\.id)
+            try deleteSequences(handle, favorites.map(\.seq))
+        }
+        return removed
     }
 
     /// 只删除非收藏记录（保留生词），返回删除条数
@@ -303,8 +295,7 @@ final class HistoryDatabase: @unchecked Sendable {
 
     /// 回收空闲页。SQLite 删除记录后文件不一定缩小，用户显式要求释放磁盘时才调用
     func vacuum() throws {
-        try queue.sync {
-            guard let handle else { throw HistoryDatabaseError.openFailed("数据库已关闭") }
+        try withHandle { handle in
             try exec(handle, "VACUUM")
         }
     }
@@ -314,6 +305,18 @@ final class HistoryDatabase: @unchecked Sendable {
     private static let selectColumns = """
     SELECT id, term, content, source, model, created_at, favorite, fingerprint FROM history
     """
+
+    /// `selectColumns` 的结果列下标：与 SELECT 顺序一一对应，读行时按名取用避免魔法数字
+    private enum Column {
+        static let id: Int32 = 0
+        static let term: Int32 = 1
+        static let content: Int32 = 2
+        static let source: Int32 = 3
+        static let model: Int32 = 4
+        static let createdAt: Int32 = 5
+        static let favorite: Int32 = 6
+        static let fingerprint: Int32 = 7
+    }
 
     /// 取最旧的若干条（onlyNonFavorites = true 时只考虑非收藏）
     private func oldest(
@@ -350,22 +353,22 @@ final class HistoryDatabase: @unchecked Sendable {
     }
 
     private func entry(from statement: OpaquePointer, handle: OpaquePointer) throws -> HistoryEntry {
-        guard let idText = sqlite3_column_text(statement, 0),
+        guard let idText = sqlite3_column_text(statement, Column.id),
               let id = UUID(uuidString: String(cString: idText)) else {
             throw HistoryDatabaseError.statement("记录 id 无法解析")
         }
-        let model = sqlite3_column_type(statement, 4) == SQLITE_NULL
-            ? nil : String(cString: sqlite3_column_text(statement, 4))
-        let fingerprint = sqlite3_column_type(statement, 7) == SQLITE_NULL
-            ? nil : String(cString: sqlite3_column_text(statement, 7))
+        let model = sqlite3_column_type(statement, Column.model) == SQLITE_NULL
+            ? nil : String(cString: sqlite3_column_text(statement, Column.model))
+        let fingerprint = sqlite3_column_type(statement, Column.fingerprint) == SQLITE_NULL
+            ? nil : String(cString: sqlite3_column_text(statement, Column.fingerprint))
         return HistoryEntry(
-            term: String(cString: sqlite3_column_text(statement, 1)),
-            content: String(cString: sqlite3_column_text(statement, 2)),
-            source: String(cString: sqlite3_column_text(statement, 3)),
+            term: String(cString: sqlite3_column_text(statement, Column.term)),
+            content: String(cString: sqlite3_column_text(statement, Column.content)),
+            source: String(cString: sqlite3_column_text(statement, Column.source)),
             model: model,
-            date: Date(timeIntervalSince1970: sqlite3_column_double(statement, 5)),
+            date: Date(timeIntervalSince1970: sqlite3_column_double(statement, Column.createdAt)),
             id: id,
-            favorite: sqlite3_column_int(statement, 6) != 0,
+            favorite: sqlite3_column_int(statement, Column.favorite) != 0,
             fingerprint: fingerprint
         )
     }

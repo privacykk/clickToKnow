@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// 历史记录（生词本）：左侧「搜索 + 来源筛选 + 按日分组列表」，右侧完整释义详情。
 /// 支持单条删除、清空（二次确认）与按当前筛选导出 CSV / Anki TSV；
@@ -40,8 +41,14 @@ struct HistoryView: View {
     @State private var noticeTask: Task<Void, Never>?
     /// 搜索框焦点（⌘F 聚焦）
     @FocusState private var searchFocused: Bool
+    /// 悬停中的来源胶囊：驱动未选中态的浅底反馈（选中态底色已足够醒目，不再叠加）
+    @State private var hoveredSourceChip: HistoryFilter.Source?
+    /// 悬停中的收藏胶囊（与来源胶囊同一套 hover 反馈）
+    @State private var hoveredFavoriteChip = false
     /// 侧栏悬停行：轻量高亮反馈，选中态仍交给 List 原生渲染
     @State private var hoveredID: HistoryEntry.ID?
+    /// 列表的滚动代理：键盘导航时把目标行滚进可视区
+    @State private var listProxy: ScrollViewProxy?
     /// 已折叠的日期分组（自管折叠态：原生 Section 在 sidebar 下折叠态不可控）
     @State private var collapsedDays: Set<Date> = []
     /// 悬停中的分组标题：驱动色带提亮与小手光标
@@ -106,19 +113,21 @@ struct HistoryView: View {
 
     // MARK: - 左侧列表
 
-    /// 侧栏：搜索框 + 来源胶囊 + 分组列表 + 底部计数
+    /// 侧栏：搜索框 + 来源胶囊 + 分组列表 + 底部计数。
+    /// 筛选是否生效在这里算一次并向下透传，避免 body 各处重复推导。
     private var sidebar: some View {
-        VStack(spacing: 0) {
+        let filtersActive = hasActiveFilters
+        return VStack(spacing: 0) {
             if let blockedReason {
                 blockedBanner(blockedReason)
             } else if let loadWarning {
                 warningBanner(loadWarning)
             }
-            VStack(spacing: 8) {
+            VStack(spacing: CTKSpacing.m) {
                 searchField
-                filterBar
+                filterBar(filtersActive: filtersActive)
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, CTKSpacing.l)
             .padding(.top, 10)
             .padding(.bottom, 10)
 
@@ -131,65 +140,70 @@ struct HistoryView: View {
                 } else if isPreparingHistory {
                     preparingHistory
                 } else {
-                    emptySidebar
+                    emptySidebar(filtersActive: filtersActive)
                 }
             } else {
                 entryList
             }
 
-            footer
+            footer(filtersActive: filtersActive)
         }
     }
 
-    /// 顶部告警横幅：只在启动加载出问题时出现（如原文件损坏已备份），不占常驻空间
+    /// 顶部告警横幅：只在启动加载出问题时出现（如原文件损坏已备份），不占常驻空间。
+    /// 版式与 blockedBanner 对齐：主色标题 + 次要色正文，两档横幅观感一致。
     private func warningBanner(_ text: String) -> some View {
-        HStack(alignment: .top, spacing: 6) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 11))
+        VStack(alignment: .leading, spacing: 6) {
+            Label("历史记录加载遇到问题", systemImage: "exclamationmark.triangle.fill")
+                .font(.callout.weight(.semibold))
                 .foregroundStyle(.orange)
             Text(text)
-                .font(.caption)
+                .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .topTrailing) {
             Button {
                 loadWarning = nil
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 9))
+                    .font(.system(size: CTKFont.badge))
             }
             .buttonStyle(.plain)
             .help("已知悉，隐藏提示")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color.orange.opacity(0.12))
+        .padding(.horizontal, CTKSpacing.l)
+        .padding(.vertical, CTKSpacing.m)
+        .background(CTKColor.warningBackground)
     }
 
-    /// 历史库不可用时的处理面板：说明原因，并给出「重试 / 从空历史开始」入口。
+    /// 历史库不可用时的处理面板：说明原因，并给出「重新加载 / 从空历史开始」入口。
     /// 后台准备期间（首次升级导入）单独显示 preparingHistory，不误报成空历史。
     private func blockedBanner(_ reason: HistoryBlockReason) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Label("历史记录暂不可用", systemImage: "exclamationmark.triangle.fill")
-                .font(.caption.weight(.semibold))
+                .font(.callout.weight(.semibold))
                 .foregroundStyle(.orange)
             Text(reason.message)
-                .font(.caption)
+                .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 10) {
-                Button("重试") { HistoryStore.shared.retryPreparation() }
+                Button("重新加载") { HistoryStore.shared.retryPreparation() }
+                    .neutralActionStyle()
                     .controlSize(.small)
                     .disabled(isPreparingHistory)
                 if case .corruptLegacyJSON = reason {
                     Button("从空历史开始…", role: .destructive) { confirmsStartEmpty = true }
+                        .destructiveActionStyle()
                         .controlSize(.small)
                 }
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, CTKSpacing.l)
         .padding(.vertical, 10)
-        .background(Color.orange.opacity(0.12))
+        .background(CTKColor.warningBackground)
         .confirmationDialog("从空历史开始？", isPresented: $confirmsStartEmpty) {
             Button("从空历史开始", role: .destructive) {
                 HistoryStore.shared.startEmptyAfterCorruptLegacy()
@@ -202,7 +216,7 @@ struct HistoryView: View {
 
     /// 首次升级导入旧历史期间的占位，避免被误认为「没有记录」
     private var preparingHistory: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: CTKSpacing.m) {
             Spacer()
             ProgressView().controlSize(.small)
             Text("正在准备历史记录…")
@@ -217,7 +231,7 @@ struct HistoryView: View {
     private var searchField: some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 12))
+                .font(.system(size: CTKFont.secondary))
                 .foregroundStyle(.secondary)
             TextField("搜索词条或释义", text: $query)
                 .textFieldStyle(.plain)
@@ -228,7 +242,7 @@ struct HistoryView: View {
                     clearQuery()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 12))
+                        .font(.system(size: CTKFont.secondary))
                         .foregroundStyle(.tertiary)
                 }
                 .buttonStyle(.plain)
@@ -237,31 +251,32 @@ struct HistoryView: View {
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 7)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+        // 底色与描边用系统控件色，深浅色模式自动跟随；聚焦时描边切强调色
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: CTKRadius.control))
         .overlay(
-            RoundedRectangle(cornerRadius: 8)
+            RoundedRectangle(cornerRadius: CTKRadius.control)
                 .strokeBorder(
-                    searchFocused ? Color.accentColor.opacity(0.65) : Color.primary.opacity(0.08),
+                    searchFocused ? Color(nsColor: .controlAccentColor) : Color(nsColor: .separatorColor),
                     lineWidth: searchFocused ? 1.5 : 1
                 )
         )
-        .animation(.easeInOut(duration: 0.15), value: searchFocused)
+        .animation(.easeInOut(duration: CTKAnimation.quick), value: searchFocused)
     }
 
     /// 来源胶囊筛选条：来源三档 + 收藏星标开关，右侧一键重置
-    private var filterBar: some View {
+    private func filterBar(filtersActive: Bool) -> some View {
         HStack(spacing: 6) {
             ForEach(HistoryFilter.Source.allCases) { source in
                 filterChip(source)
             }
             favoriteChip
             Spacer(minLength: 0)
-            if hasActiveFilters {
+            if filtersActive {
                 Button {
                     resetFilter()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 12))
+                        .font(.system(size: CTKFont.secondary))
                         .foregroundStyle(.tertiary)
                 }
                 .buttonStyle(.plain)
@@ -270,9 +285,11 @@ struct HistoryView: View {
         }
     }
 
-    /// 单个来源胶囊：选中态用强调色浅底 + 细描边突出，未选中也有浅底保持胶囊形态
+    /// 单个来源胶囊：选中态用强调色浅底 + 细描边突出，未选中也有浅底保持胶囊形态；
+    /// 未选中时悬停提亮一档，补足 `.plain` 样式缺失的 hover 反馈
     private func filterChip(_ source: HistoryFilter.Source) -> some View {
         let isActive = sourceFilter == source
+        let isHovered = hoveredSourceChip == source
         return Button {
             sourceFilter = source
         } label: {
@@ -283,34 +300,48 @@ struct HistoryView: View {
                 .padding(.horizontal, 9)
                 .padding(.vertical, 3)
                 .background(
-                    isActive ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.04),
+                    isActive
+                        ? Color.accentColor.opacity(0.15)
+                        : Color.primary.opacity(isHovered ? 0.05 : 0.04),
                     in: Capsule()
                 )
                 .overlay(
                     Capsule().strokeBorder(isActive ? Color.accentColor.opacity(0.35) : Color.clear)
                 )
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .onHover { inside in
+            hoveredSourceChip = inside ? source : (hoveredSourceChip == source ? nil : hoveredSourceChip)
+        }
+        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
-    /// 收藏开关胶囊：星标点亮表示「仅显示收藏」，比整行 Toggle 更省侧栏高度
+    /// 收藏开关胶囊：星标点亮表示「仅显示收藏」，比整行 Toggle 更省侧栏高度。
+    /// 选中色沿用黄色（收藏语义全局统一为黄色）
     private var favoriteChip: some View {
-        Button {
+        let isHovered = hoveredFavoriteChip
+        return Button {
             favoritesOnly.toggle()
         } label: {
             Image(systemName: favoritesOnly ? "star.fill" : "star")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(favoritesOnly ? Color.yellow : Color.secondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
+                .font(.system(size: CTKFont.badge, weight: .semibold))
+                .foregroundStyle(favoritesOnly ? CTKColor.favorite : Color.secondary)
+                .padding(.horizontal, CTKSpacing.m)
+                .padding(.vertical, CTKSpacing.s)
                 .background(
-                    favoritesOnly ? Color.yellow.opacity(0.18) : Color.primary.opacity(0.04),
+                    favoritesOnly
+                        ? CTKColor.favorite.opacity(0.18)
+                        : Color.primary.opacity(isHovered ? 0.05 : 0.04),
                     in: Capsule()
                 )
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .onHover { inside in hoveredFavoriteChip = inside }
         .help("仅显示收藏")
         .accessibilityLabel("仅显示收藏")
+        .accessibilityAddTraits(favoritesOnly ? .isSelected : [])
     }
 
     /// 按天分组后的列表（新 → 旧）。
@@ -321,25 +352,30 @@ struct HistoryView: View {
     /// 与有 tag 的条目行混排时点击位置与实际选中 id 错位（左侧高亮与右侧详情脱节，实测事故）。
     /// 改行内 onTapGesture 手动写 selection + 自绘选中底，映射恒等、任何系统版本行为一致。
     private var entryList: some View {
-        List {
-            ForEach(listing.sections) { section in
-                groupHeader(section)
-                if !collapsedDays.contains(section.id) {
-                    ForEach(section.entries) { entry in
-                        row(entry)
+        ScrollViewReader { proxy in
+            List {
+                ForEach(listing.sections) { section in
+                    groupHeader(section)
+                    if !collapsedDays.contains(section.id) {
+                        ForEach(section.entries) { entry in
+                            row(entry)
+                        }
                     }
                 }
             }
-        }
-        .listStyle(.sidebar)
-        .onMoveCommand { direction in moveSelection(direction) }
-        .onDeleteCommand {
-            guard let entry = selectedEntry else { return }
-            delete(entry)
+            .listStyle(.sidebar)
+            .onAppear { listProxy = proxy }
+            .onDisappear { listProxy = nil }
+            .onMoveCommand { direction in moveSelection(direction) }
+            .onDeleteCommand {
+                guard let entry = selectedEntry else { return }
+                delete(entry)
+            }
         }
     }
 
-    /// 方向键在「展开中的条目」里上下移动选中项（折叠组内的行不可见，不参与导航）
+    /// 方向键在「展开中的条目」里上下移动选中项（折叠组内的行不可见，不参与导航）。
+    /// 键盘导航后主动滚到目标行：折叠 / 筛选后目标行可能在可视区外，不滚会「选中但看不见」。
     private func moveSelection(_ direction: MoveCommandDirection) {
         let rows = listing.expandedEntries(collapsedDays: collapsedDays)
         guard !rows.isEmpty else { return }
@@ -351,18 +387,22 @@ struct HistoryView: View {
         default: return
         }
         selection = rows[next].id
+        // anchor 传 nil 走最小滚动：目标行已可见时不再每次都把它拽到中央
+        listProxy?.scrollTo(rows[next].id, anchor: nil)
     }
 
-    /// 分组标题行：每个日期一个色相的圆角色带（字号/高度加大），箭头常显指示折叠态，
-    /// 悬停提亮 + 小手光标，点击折叠/展开。无 tag 不参与选中；不透明底色遮掉原生行高亮。
+    /// 分组标题行：统一强调色浅底色带（不再按天轮转色相，避免与来源色 / 收藏黄抢眼），
+    /// 箭头常显指示折叠态，悬停提亮 + 小手光标，点击折叠/展开。无 tag 不参与选中；不透明底色遮掉原生行高亮。
+    /// 行内边距与条目行共用 `Self.listRowInsets` + 同一档水平 padding：两行的色带 / 卡片同宽，
+    /// 不会出现「标题比内容窄一截」的错位（实机反馈）。
     private func groupHeader(_ section: HistoryListing.DaySection) -> some View {
         let collapsed = collapsedDays.contains(section.id)
-        let hue = dayHue(section.id)
+        let tint = Color.accentColor
         let hovered = hoveredHeader == section.id
         return HStack(spacing: 7) {
             Image(systemName: "chevron.down")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(hue)
+                .font(.system(size: CTKFont.badge, weight: .bold))
+                .foregroundStyle(tint)
                 .rotationEffect(.degrees(collapsed ? -90 : 0))
             Text(section.title)
                 .font(.system(size: 13, weight: .semibold))
@@ -370,24 +410,28 @@ struct HistoryView: View {
             Spacer(minLength: 6)
             Text("\(section.entries.count)")
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(hue)
+                .foregroundStyle(tint)
                 .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(hue.opacity(0.18), in: Capsule())
+                .padding(.vertical, CTKSpacing.xs)
+                .background(tint.opacity(0.18), in: Capsule())
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.horizontal, CTKSpacing.s)
+        .padding(.vertical, 6)
         .background(
             ZStack {
                 // 不透明底：遮住 sidebar 原生悬停/选中高亮，色带观感才干净
-                RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .windowBackgroundColor))
-                RoundedRectangle(cornerRadius: 8).fill(hue.opacity(hovered ? 0.26 : 0.15))
+                RoundedRectangle(cornerRadius: CTKRadius.small).fill(Color(nsColor: .windowBackgroundColor))
+                RoundedRectangle(cornerRadius: CTKRadius.small).fill(tint.opacity(hovered ? 0.18 : 0.10))
             }
         )
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(hue.opacity(0.3)))
-        .contentShape(RoundedRectangle(cornerRadius: 8))
-        .listRowInsets(EdgeInsets(top: 6, leading: 8, bottom: 3, trailing: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: CTKRadius.small)
+                .strokeBorder(tint.opacity(hovered ? 0.28 : 0.12))
+        )
+        .contentShape(RoundedRectangle(cornerRadius: CTKRadius.small))
+        .listRowInsets(Self.listRowInsets)
         .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
         .onTapGesture {
             withAnimation(.easeInOut(duration: 0.18)) {
                 if collapsed {
@@ -411,28 +455,26 @@ struct HistoryView: View {
         .accessibilityLabel("\(section.title)，\(section.entries.count) 条，\(collapsed ? "已折叠" : "已展开")")
     }
 
-    /// 日期色相：按天序数在色环上取色——相邻日期色相不同，同一天永远同色
-    private func dayHue(_ day: Date) -> Color {
-        let palette: [Color] = [.purple, .teal, .orange, .pink, .indigo, .green, .cyan, .brown]
-        let ordinal = Int(day.timeIntervalSince1970 / 86_400)
-        return palette[((ordinal % palette.count) + palette.count) % palette.count]
-    }
+    /// 列表行统一内边距：分组标题色带与条目卡片必须同宽同起点，
+    /// 否则在带行内边距的 sidebar 样式下标题会比内容窄一截（实机反馈）。
+    private static let listRowInsets = EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8)
 
     /// 单行：来源徽标 + 词条/时间、来源与模型、释义首行预览；悬停轻量高亮
     private func row(_ entry: HistoryEntry) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            sourceBadge(entry)
+        let source = Self.presentation(of: entry)
+        return HStack(alignment: .top, spacing: CTKSpacing.m) {
+            sourceBadge(source)
                 .padding(.top, 1)
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: CTKSpacing.xs) {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     Text(entry.term)
                         .font(.system(size: 13, weight: .semibold))
                         .lineLimit(1)
                     if entry.isFavorite {
                         Image(systemName: "star.fill")
-                            .font(.system(size: 9))
+                            .font(.system(size: CTKFont.badge))
                             .accessibilityLabel("已收藏")
-                            .foregroundStyle(Color.yellow)
+                            .foregroundStyle(CTKColor.favorite)
                     }
                     Spacer(minLength: 6)
                     Text(entry.date.formatted(date: .omitted, time: .shortened))
@@ -440,7 +482,7 @@ struct HistoryView: View {
                         .foregroundStyle(.tertiary)
                 }
 
-                Text(sourceLabel(entry))
+                Text(source.label)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -454,16 +496,21 @@ struct HistoryView: View {
                 }
             }
         }
-        .padding(.vertical, 4)
-        .padding(.horizontal, 4)
+        .padding(.vertical, CTKSpacing.s)
+        .padding(.horizontal, CTKSpacing.s)
         .background(
-            RoundedRectangle(cornerRadius: 6)
+            RoundedRectangle(cornerRadius: CTKRadius.small)
                 .fill(
                     selection == entry.id
-                        ? Color.accentColor.opacity(0.18)
+                        ? CTKColor.selectedFill
                         : Color.primary.opacity(hoveredID == entry.id ? 0.05 : 0)
                 )
         )
+        // 与分组标题共用同一套行内边距：色带与卡片同宽同起点；
+        // 原生分隔线与行背景一并去掉，圆角卡片才不会被拉成整行方条
+        .listRowInsets(Self.listRowInsets)
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
         .contentShape(Rectangle())
         .onTapGesture {
             selection = entry.id
@@ -485,27 +532,27 @@ struct HistoryView: View {
     }
 
     /// 来源徽标：图标落在来源色浅底圆角块里，列表扫读时一眼区分大模型 / 词典
-    private func sourceBadge(_ entry: HistoryEntry) -> some View {
-        Image(systemName: sourceIcon(entry))
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(sourceColor(entry))
+    private func sourceBadge(_ source: SourcePresentation) -> some View {
+        Image(systemName: source.icon)
+            .font(.system(size: CTKFont.badge, weight: .semibold))
+            .foregroundStyle(source.color)
             .frame(width: 22, height: 22)
-            .background(sourceColor(entry).opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
+            .background(source.color.opacity(0.14), in: RoundedRectangle(cornerRadius: CTKRadius.small))
     }
 
     /// 无记录 / 无匹配时的侧栏空态
-    private var emptySidebar: some View {
+    private func emptySidebar(filtersActive: Bool) -> some View {
         VStack(spacing: 10) {
             Spacer()
-            Image(systemName: hasActiveFilters ? "line.3.horizontal.decrease.circle" : "clock.arrow.circlepath")
-                .font(.system(size: 24, weight: .light))
+            Image(systemName: filtersActive ? "line.3.horizontal.decrease.circle" : "clock.arrow.circlepath")
+                .font(.system(size: CTKFont.cardIcon, weight: .light))
                 .foregroundStyle(.secondary)
                 .frame(width: 56, height: 56)
-                .background(Color.primary.opacity(0.05), in: Circle())
-            Text(hasActiveFilters ? "没有匹配的记录" : "还没有查询记录")
+                .background(CTKColor.hoverFill, in: Circle())
+            Text(filtersActive ? "没有匹配的记录" : "还没有查询记录")
                 .font(.callout)
                 .foregroundStyle(.secondary)
-            if hasActiveFilters {
+            if filtersActive {
                 Button("清除筛选") { resetFilter() }
                     .buttonStyle(.link)
             } else {
@@ -521,14 +568,17 @@ struct HistoryView: View {
     }
 
     /// 底部状态栏：总数 / 筛选计数 + 操作反馈（带结果图标，成功/失败一眼可辨）
-    private var footer: some View {
-        VStack(spacing: 0) {
+    private func footer(filtersActive: Bool) -> some View {
+        let summary = filtersActive
+            ? "共 \(entries.count) 条 · 筛选后 \(listing.visible.count) 条"
+            : "共 \(entries.count) 条记录"
+        return VStack(spacing: 0) {
             Divider()
             HStack(spacing: 6) {
                 Image(systemName: "clock.arrow.circlepath")
-                    .font(.system(size: 10))
+                    .font(.system(size: CTKFont.badge))
                     .foregroundStyle(.tertiary)
-                Text(summaryText)
+                Text(summary)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -536,7 +586,7 @@ struct HistoryView: View {
                 if let notice {
                     HStack(spacing: 3) {
                         Image(systemName: noticeIsError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
-                            .font(.system(size: 10))
+                            .font(.system(size: CTKFont.badge))
                         Text(notice)
                             .font(.caption2)
                     }
@@ -544,9 +594,9 @@ struct HistoryView: View {
                     .lineLimit(1)
                 }
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, CTKSpacing.l)
             .padding(.vertical, 6)
-            .animation(.easeInOut(duration: 0.2), value: notice)
+            .animation(.easeInOut(duration: CTKAnimation.normal), value: notice)
         }
     }
 
@@ -564,19 +614,20 @@ struct HistoryView: View {
 
     /// 详情正文：标题行（词条 + 收藏 + 操作）+ 元信息胶囊 + 卡片化 Markdown 内容
     private func detailView(_ entry: HistoryEntry) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+        let source = Self.presentation(of: entry)
+        return ScrollView {
+            VStack(alignment: .leading, spacing: CTKSpacing.xl) {
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: CTKSpacing.m) {
                         Text(entry.term)
-                            .font(.system(size: 28, weight: .bold, design: .rounded))
+                            .font(.title2.bold())
                             .textSelection(.enabled)
                         Button {
                             HistoryStore.shared.toggleFavorite(id: entry.id)
                         } label: {
                             Image(systemName: entry.isFavorite ? "star.fill" : "star")
-                                .font(.system(size: 15))
-                                .foregroundStyle(entry.isFavorite ? Color.yellow : Color.secondary)
+                                .font(.system(size: CTKFont.title))
+                                .foregroundStyle(entry.isFavorite ? CTKColor.favorite : Color.secondary)
                         }
                         .buttonStyle(.plain)
                         .help(entry.isFavorite ? "取消收藏" : "收藏")
@@ -598,12 +649,8 @@ struct HistoryView: View {
                         .help("删除这条记录")
                     }
 
-                    HStack(spacing: 8) {
-                        metaChip(
-                            systemImage: sourceIcon(entry),
-                            text: sourceLabel(entry),
-                            color: sourceColor(entry)
-                        )
+                    HStack(spacing: CTKSpacing.m) {
+                        metaChip(systemImage: source.icon, text: source.label, color: source.color)
                         metaChip(
                             systemImage: "clock",
                             text: entry.date.formatted(date: .abbreviated, time: .shortened),
@@ -615,35 +662,35 @@ struct HistoryView: View {
                 // 释义正文落在浅色卡片里，与窗口底色拉开层次，长文阅读更聚焦
                 MarkdownText(markdown: entry.content)
                     .padding(18)
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: CTKRadius.card))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 12)
+                        RoundedRectangle(cornerRadius: CTKRadius.card)
                             .strokeBorder(Color.primary.opacity(0.07))
                     )
             }
-            .padding(24)
+            .padding(CTKSpacing.xxl)
         }
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
     /// 元信息胶囊（来源 / 时间）：浅底 + 同色细描边
     private func metaChip(systemImage: String, text: String, color: Color) -> some View {
-        HStack(spacing: 4) {
+        HStack(spacing: CTKSpacing.s) {
             Image(systemName: systemImage)
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: CTKFont.badge, weight: .semibold))
             Text(text)
                 .font(.caption)
         }
         .foregroundStyle(color)
         .padding(.horizontal, 9)
-        .padding(.vertical, 4)
+        .padding(.vertical, CTKSpacing.s)
         .background(color.opacity(0.12), in: Capsule())
         .overlay(Capsule().strokeBorder(color.opacity(0.22)))
     }
 
     /// 未选中条目时的占位页
     private var placeholder: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: CTKSpacing.l) {
             Image(systemName: "text.quote")
                 .font(.system(size: 26, weight: .light))
                 .foregroundStyle(Color.accentColor.opacity(0.7))
@@ -669,11 +716,12 @@ struct HistoryView: View {
     private var toolbarContent: some ToolbarContent {
         ToolbarItem(placement: .navigation) {
             Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
+                withAnimation(.easeInOut(duration: CTKAnimation.normal)) {
                     columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
                 }
             } label: {
-                Image(systemName: "sidebar.left")
+                // 折叠后图标填实，直观区分「展开 / 已隐藏」两种状态
+                Image(systemName: columnVisibility == .detailOnly ? "sidebar.left" : "sidebar.left.fill")
             }
             .help("显示 / 隐藏侧栏")
         }
@@ -721,13 +769,6 @@ struct HistoryView: View {
         return listing.entriesByID[selection]
     }
 
-    /// 底部计数：无筛选时只显示总数
-    private var summaryText: String {
-        hasActiveFilters
-            ? "共 \(entries.count) 条 · 筛选后 \(listing.visible.count) 条"
-            : "共 \(entries.count) 条记录"
-    }
-
     /// 重算一次性派生结果（数据 / 筛选 / 收藏开关变化时调用）
     private func rebuildListing() {
         listing = HistoryListing(entries: entries, filter: filter, favoritesOnly: favoritesOnly)
@@ -737,7 +778,7 @@ struct HistoryView: View {
     private func scheduleQuery(_ newValue: String) {
         queryDebounce?.cancel()
         queryDebounce = Task {
-            try? await Task.sleep(nanoseconds: 150_000_000)
+            try? await Task.sleep(nanoseconds: UInt64(CTKDuration.searchDebounce * 1_000_000_000))
             guard !Task.isCancelled else { return }
             appliedQuery = newValue
         }
@@ -760,10 +801,7 @@ struct HistoryView: View {
         }()
         isPreparingHistory = HistoryStore.shared.state == .loading
         rebuildListing()
-        if let selection, listing.visible.contains(where: { $0.id == selection }) {
-            return
-        }
-        selection = listing.visible.first?.id
+        reconcileSelection()
     }
 
     /// 筛选变化后，若选中项不在结果里则自动落到首条，避免详情与列表脱节
@@ -783,15 +821,43 @@ struct HistoryView: View {
 
     // MARK: - 行为
 
-    /// 导出格式：CSV 通用 / Anki TSV 可直接导入 Anki
+    /// 导出格式：CSV 通用 / Anki TSV 可直接导入 Anki。
+    /// 文件名 / 扩展名 / MIME 集中在枚举上，保存面板与写文件只问枚举，不再散落三元判断。
     private enum ExportFormat {
         case csv, anki
 
-        /// 保存面板默认文件名
-        var fileName: String {
+        /// 保存面板默认文件名（带扩展名，与旧行为一致）
+        var defaultFileName: String {
+            "\(baseName).\(fileExtension)"
+        }
+
+        /// 不含扩展名的文件名主体
+        private var baseName: String {
             switch self {
-            case .csv: return "clicktoknow-history.csv"
-            case .anki: return "clicktoknow-anki.txt"
+            case .csv: return "clicktoknow-history"
+            case .anki: return "clicktoknow-anki"
+            }
+        }
+
+        /// 文件扩展名
+        var fileExtension: String {
+            switch self {
+            case .csv: return "csv"
+            case .anki: return "txt"
+            }
+        }
+
+        /// 保存面板允许的类型（UTType 按扩展名反查，系统自动追加扩展名）
+        var contentType: UTType {
+            UTType(filenameExtension: fileExtension) ?? .plainText
+        }
+
+        /// 按当前筛选结果生成导出文本（HistoryStore.shared 在主线程，显式标注隔离）
+        @MainActor
+        func exportText(_ entries: [HistoryEntry]) -> String {
+            switch self {
+            case .csv: return HistoryStore.shared.exportCSV(entries)
+            case .anki: return HistoryStore.shared.exportAnkiTSV(entries)
             }
         }
     }
@@ -802,12 +868,11 @@ struct HistoryView: View {
         guard !source.isEmpty else { return }
 
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = format.fileName
+        panel.nameFieldStringValue = format.defaultFileName
+        panel.allowedContentTypes = [format.contentType]
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        let text = format == .csv
-            ? HistoryStore.shared.exportCSV(source)
-            : HistoryStore.shared.exportAnkiTSV(source)
+        let text = format.exportText(source)
         do {
             try text.write(to: url, atomically: true, encoding: .utf8)
             showNotice("已导出 \(source.count) 条")
@@ -844,7 +909,7 @@ struct HistoryView: View {
         noticeIsError = isError
         noticeTask?.cancel()
         noticeTask = Task {
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            try? await Task.sleep(nanoseconds: UInt64(CTKDuration.notice * 1_000_000_000))
             guard !Task.isCancelled else { return }
             notice = nil
         }
@@ -852,24 +917,25 @@ struct HistoryView: View {
 
     // MARK: - 展示辅助
 
-    /// 是否大模型来源
-    private func isLLM(_ entry: HistoryEntry) -> Bool {
-        entry.source == Interpretation.Source.llm.rawValue
+    /// 来源在界面上的三要素：图标 / 文案 / 颜色一次算出，
+    /// 同一条目在行与详情里只推导一次，徽标与胶囊共享同一份结果（避免 `sourceColor` 一行调两遍）
+    private struct SourcePresentation {
+        let icon: String
+        let label: String
+        let color: Color
     }
 
-    private func sourceIcon(_ entry: HistoryEntry) -> String {
-        isLLM(entry) ? "sparkles" : "character.book.closed"
-    }
-
-    /// 来源文案：大模型附带模型名，系统词典固定文案
-    private func sourceLabel(_ entry: HistoryEntry) -> String {
-        guard isLLM(entry) else { return "系统词典" }
-        guard let model = entry.model, !model.isEmpty else { return "大模型" }
-        return "大模型 · \(model)"
-    }
-
-    /// 来源色：大模型紫 / 系统词典青，侧栏徽标与详情胶囊共用同一口径
-    private func sourceColor(_ entry: HistoryEntry) -> Color {
-        isLLM(entry) ? .purple : .teal
+    /// 来源展示三要素：大模型紫 sparkles + 模型名，系统词典青 book + 固定文案
+    private static func presentation(of entry: HistoryEntry) -> SourcePresentation {
+        let isLLM = entry.source == Interpretation.Source.llm.rawValue
+        if !isLLM {
+            return SourcePresentation(icon: "character.book.closed", label: "系统词典", color: .teal)
+        }
+        let model = entry.model.flatMap { $0.isEmpty ? nil : $0 }
+        return SourcePresentation(
+            icon: "sparkles",
+            label: model.map { "大模型 · \($0)" } ?? "大模型",
+            color: .purple
+        )
     }
 }

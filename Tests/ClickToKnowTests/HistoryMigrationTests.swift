@@ -27,12 +27,6 @@ final class HistoryMigrationTests: XCTestCase {
     private var legacyURL: URL { directory.appendingPathComponent(HistoryFiles.legacyJSONName) }
     private var migratedURL: URL { directory.appendingPathComponent(HistoryFiles.migratedJSONName) }
 
-    private func makeStore() -> HistoryStore {
-        let store = HistoryStore(directory: directory, autostart: false)
-        store.prepareSynchronously()
-        return store
-    }
-
     private func writeLegacyJSON(_ entries: [HistoryEntry]) throws {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -56,14 +50,14 @@ final class HistoryMigrationTests: XCTestCase {
 
     /// 没有旧文件：直接初始化空库并标记完成，不产生任何警告
     func test_emptyDirectoryStartsReady() {
-        let store = makeStore()
+        let store = TestHelpers.makeStore(in: directory)
         XCTAssertEqual(store.state, .ready)
         XCTAssertTrue(store.entries.isEmpty)
         XCTAssertNil(store.loadWarning)
         XCTAssertFalse(FileManager.default.fileExists(atPath: legacyURL.path))
 
         // 再次启动仍是空库，不会被误判成「待迁移」
-        let reopened = makeStore()
+        let reopened = TestHelpers.makeStore(in: directory)
         XCTAssertEqual(reopened.state, .ready)
         XCTAssertTrue(reopened.entries.isEmpty)
     }
@@ -75,7 +69,7 @@ final class HistoryMigrationTests: XCTestCase {
         let third = makeEntry("pod", at: 100)
         try writeLegacyJSON([first, second, third])
 
-        let store = makeStore()
+        let store = TestHelpers.makeStore(in: directory)
 
         XCTAssertEqual(store.state, .ready)
         XCTAssertEqual(store.entries.map(\.term), ["helm", "ingress", "pod"], "新 → 旧顺序必须保持")
@@ -96,10 +90,10 @@ final class HistoryMigrationTests: XCTestCase {
         }
         try writeLegacyJSON(entries)
 
-        let store = makeStore()
+        let store = TestHelpers.makeStore(in: directory)
 
         XCTAssertEqual(store.entries.map(\.term), entries.map(\.term))
-        XCTAssertEqual(makeStore().entries.map(\.term), entries.map(\.term), "重启后顺序仍稳定")
+        XCTAssertEqual(TestHelpers.makeStore(in: directory).entries.map(\.term), entries.map(\.term), "重启后顺序仍稳定")
     }
 
     /// 重复 uuid：保留数组里较新的一条，并给出提示
@@ -110,7 +104,7 @@ final class HistoryMigrationTests: XCTestCase {
             makeEntry("older", at: 100, id: id),
         ])
 
-        let store = makeStore()
+        let store = TestHelpers.makeStore(in: directory)
 
         XCTAssertEqual(store.entries.map(\.term), ["newer"])
         let warning = try XCTUnwrap(store.loadWarning)
@@ -125,7 +119,7 @@ final class HistoryMigrationTests: XCTestCase {
         """
         try Data(raw.utf8).write(to: legacyURL)
 
-        let store = makeStore()
+        let store = TestHelpers.makeStore(in: directory)
 
         XCTAssertEqual(store.state, .ready)
         XCTAssertEqual(store.entries.map(\.term), ["helm"])
@@ -135,7 +129,7 @@ final class HistoryMigrationTests: XCTestCase {
     /// 0 字节文件视为「还没有历史」，不算损坏
     func test_emptyLegacyFileIsNotCorruption() throws {
         try Data().write(to: legacyURL)
-        let store = makeStore()
+        let store = TestHelpers.makeStore(in: directory)
         XCTAssertEqual(store.state, .ready)
         XCTAssertTrue(store.entries.isEmpty)
         XCTAssertTrue(FileManager.default.fileExists(atPath: migratedURL.path), "空文件也要归档，避免反复判待迁移")
@@ -146,10 +140,10 @@ final class HistoryMigrationTests: XCTestCase {
     /// 重复启动不重复导入
     func test_repeatedStartupDoesNotDuplicate() throws {
         try writeLegacyJSON([makeEntry("helm", at: 100)])
-        let first = makeStore()
+        let first = TestHelpers.makeStore(in: directory)
         XCTAssertEqual(first.entries.count, 1)
 
-        let second = makeStore()
+        let second = TestHelpers.makeStore(in: directory)
         XCTAssertEqual(second.entries.count, 1)
         XCTAssertEqual(second.loadWarning, nil, "已归档后不再提示导入")
     }
@@ -157,13 +151,13 @@ final class HistoryMigrationTests: XCTestCase {
     /// 清空历史后重启：迁移标记保留，不会把已删除的数据导回来
     func test_clearThenRestartDoesNotReimport() throws {
         try writeLegacyJSON([makeEntry("helm", at: 100), makeEntry("pod", at: 200)])
-        let store = makeStore()
+        let store = TestHelpers.makeStore(in: directory)
         XCTAssertEqual(store.entries.count, 2)
 
         store.removeAll()
         store.flush()
 
-        let reopened = makeStore()
+        let reopened = TestHelpers.makeStore(in: directory)
         XCTAssertTrue(reopened.entries.isEmpty)
         XCTAssertEqual(reopened.storageStats().recordCount, 0)
     }
@@ -175,7 +169,7 @@ final class HistoryMigrationTests: XCTestCase {
         let corrupt = "{ 这不是合法 JSON"
         try Data(corrupt.utf8).write(to: legacyURL)
 
-        let store = makeStore()
+        let store = TestHelpers.makeStore(in: directory)
 
         guard case .blocked(.corruptLegacyJSON(let message)) = store.state else {
             return XCTFail("应为「旧文件损坏」状态，实际 \(store.state)")
@@ -190,7 +184,7 @@ final class HistoryMigrationTests: XCTestCase {
     func test_startEmptyAfterCorruptKeepsBackup() throws {
         let corrupt = "{ 坏文件"
         try Data(corrupt.utf8).write(to: legacyURL)
-        let store = makeStore()
+        let store = TestHelpers.makeStore(in: directory)
 
         store.startEmptyAfterCorruptLegacy()
         store.flush()
@@ -204,7 +198,7 @@ final class HistoryMigrationTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: legacyURL.path))
 
         // 之后重启不再提示、不再导入
-        let reopened = makeStore()
+        let reopened = TestHelpers.makeStore(in: directory)
         XCTAssertEqual(reopened.state, .ready)
         XCTAssertTrue(reopened.entries.isEmpty)
     }
@@ -247,7 +241,7 @@ final class HistoryMigrationTests: XCTestCase {
         database.close()
 
         // 下一次启动：补归档，记录数不变
-        let store = makeStore()
+        let store = TestHelpers.makeStore(in: directory)
         XCTAssertEqual(store.entries.count, 2)
         XCTAssertFalse(FileManager.default.fileExists(atPath: legacyURL.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: migratedURL.path))
@@ -261,7 +255,7 @@ final class HistoryMigrationTests: XCTestCase {
         XCTAssertEqual(sqlite3_exec(handle, "PRAGMA user_version = 99", nil, nil, nil), SQLITE_OK)
         sqlite3_close(handle)
 
-        let store = makeStore()
+        let store = TestHelpers.makeStore(in: directory)
 
         guard case .blocked(.unreadable(let message)) = store.state else {
             return XCTFail("应为不可用状态，实际 \(store.state)")

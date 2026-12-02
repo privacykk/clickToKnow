@@ -13,7 +13,7 @@ final class HistoryStoreTests: XCTestCase {
         super.setUp()
         directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("ClickToKnowTests-\(UUID().uuidString)", isDirectory: true)
-        store = makeStore()
+        store = TestHelpers.makeStore(in: directory)
     }
 
     override func tearDown() {
@@ -21,13 +21,6 @@ final class HistoryStoreTests: XCTestCase {
         store = nil
         directory = nil
         super.tearDown()
-    }
-
-    /// 同步准备的历史库（异步准备会让断言依赖调度时机）
-    private func makeStore() -> HistoryStore {
-        let store = HistoryStore(directory: directory, autostart: false)
-        store.prepareSynchronously()
-        return store
     }
 
     /// 构造测试用释义
@@ -53,7 +46,7 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(store.entries.last?.term, "term-10")
 
         // 磁盘上同样只保留 500 条
-        let reloaded = makeStore()
+        let reloaded = TestHelpers.makeStore(in: directory)
         XCTAssertEqual(reloaded.entries.count, 500)
         XCTAssertEqual(reloaded.entries.last?.term, "term-10")
     }
@@ -61,7 +54,7 @@ final class HistoryStoreTests: XCTestCase {
     func test_persistenceRoundTrip() {
         store.add(makeInterpretation("helm", content: "包管理器"), model: "deepseek-chat")
         store.flush()
-        let reloaded = makeStore()
+        let reloaded = TestHelpers.makeStore(in: directory)
         XCTAssertEqual(reloaded.entries.count, 1)
         XCTAssertEqual(reloaded.entries.first?.term, "helm")
         XCTAssertEqual(reloaded.entries.first?.content, "包管理器")
@@ -74,7 +67,7 @@ final class HistoryStoreTests: XCTestCase {
             store.add(makeInterpretation("word-\(index)"), model: nil)
         }
         store.flush()
-        let reloaded = makeStore()
+        let reloaded = TestHelpers.makeStore(in: directory)
         XCTAssertEqual(reloaded.entries.count, 500)
         XCTAssertEqual(reloaded.entries.last?.id, id, "收藏不被自动淘汰")
         XCTAssertTrue(reloaded.entries.last?.isFavorite == true)
@@ -103,7 +96,7 @@ final class HistoryStoreTests: XCTestCase {
         store.removeAll()
         XCTAssertTrue(store.entries.isEmpty)
         store.flush()
-        XCTAssertEqual(makeStore().entries.count, 0)
+        XCTAssertEqual(TestHelpers.makeStore(in: directory).entries.count, 0)
     }
 
     /// 单条删除只移除目标记录，其余顺序与磁盘内容保持一致
@@ -114,7 +107,7 @@ final class HistoryStoreTests: XCTestCase {
         store.remove(id: target.id)
         XCTAssertEqual(store.entries.map(\.term), ["ingress"])
         store.flush()
-        XCTAssertEqual(makeStore().entries.map(\.term), ["ingress"])
+        XCTAssertEqual(TestHelpers.makeStore(in: directory).entries.map(\.term), ["ingress"])
     }
 
     /// 删除不存在的 id 不应改动数据
@@ -145,7 +138,7 @@ final class HistoryStoreTests: XCTestCase {
         store.add(makeInterpretation("helm"), model: nil)
         XCTAssertEqual(store.entries.map(\.term), ["helm"], "内存立即可见")
         store.flush()
-        XCTAssertEqual(makeStore().entries.map(\.term), ["helm"])
+        XCTAssertEqual(TestHelpers.makeStore(in: directory).entries.map(\.term), ["helm"])
     }
 
     /// 连续写入全部落盘：最终状态完整、顺序与内存一致
@@ -154,7 +147,7 @@ final class HistoryStoreTests: XCTestCase {
             store.add(makeInterpretation("term-\(index)"), model: nil)
         }
         store.flush()
-        let reloaded = makeStore()
+        let reloaded = TestHelpers.makeStore(in: directory)
         XCTAssertEqual(reloaded.entries.count, 50)
         XCTAssertEqual(reloaded.entries.first?.term, "term-49")
         XCTAssertEqual(reloaded.entries.last?.term, "term-0")
@@ -164,7 +157,7 @@ final class HistoryStoreTests: XCTestCase {
     func test_validStoreHasNoWarning() {
         store.add(makeInterpretation("helm"), model: nil)
         store.flush()
-        let reloaded = makeStore()
+        let reloaded = TestHelpers.makeStore(in: directory)
         XCTAssertNil(reloaded.loadWarning)
         XCTAssertEqual(reloaded.state, .ready)
     }

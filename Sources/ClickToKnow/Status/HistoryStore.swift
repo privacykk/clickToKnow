@@ -148,7 +148,7 @@ final class HistoryStore {
             entries = output.entries
             loadWarning = output.warning
             state = .ready
-            notifyChange()
+            storeDidChange()
         case .failure(let error):
             // 旧文件解析失败可重试或选择空库；其余（磁盘、权限、结构）统一按迁移失败处理
             let block: HistoryBlockReason
@@ -161,7 +161,7 @@ final class HistoryStore {
             state = .blocked(block)
             loadWarning = block.message
             Log.app.error("历史记录初始化失败：\(block.message)")
-            notifyChange()
+            storeDidChange()
         }
     }
 
@@ -179,7 +179,7 @@ final class HistoryStore {
         )
         entries.insert(entry, at: 0)
         let evicted = trimInMemory()
-        notifyChange()
+        storeDidChange()
         notifyRemoval(evicted)
         let limit = retention()
         persist("保存历史记录") { database in
@@ -193,7 +193,7 @@ final class HistoryStore {
         guard let index = entries.firstIndex(where: { $0.id == id }) else { return nil }
         let favorite = !entries[index].isFavorite
         entries[index].favorite = favorite
-        notifyChange()
+        storeDidChange()
         persist("更新收藏") { database in
             _ = try database.setFavorite(id, favorite: favorite)
         }
@@ -204,7 +204,7 @@ final class HistoryStore {
     func remove(id: HistoryEntry.ID) {
         guard let removed = entries.first(where: { $0.id == id }) else { return }
         entries.removeAll { $0.id == id }
-        notifyChange()
+        storeDidChange()
         notifyRemoval([removed])
         persist("删除历史记录") { database in
             _ = try database.delete(id)
@@ -215,7 +215,7 @@ final class HistoryStore {
     func removeAll() {
         let removed = entries
         entries.removeAll()
-        notifyChange()
+        storeDidChange()
         notifyRemoval(removed)
         persist("清空历史记录") { database in
             try database.deleteAll()
@@ -235,7 +235,7 @@ final class HistoryStore {
             Task { @MainActor [weak self] in
                 guard let self, let loaded else { return }
                 self.entries = loaded
-                self.notifyChange()
+                self.storeDidChange()
             }
         }
     }
@@ -352,7 +352,7 @@ final class HistoryStore {
         let evicted = trimInMemory(limit: limit)
         let removed = evicted.count
         if removed > 0 {
-            notifyChange()
+            storeDidChange()
             notifyRemoval(evicted)
         }
         persist("应用历史保留条数") { database in
@@ -367,7 +367,7 @@ final class HistoryStore {
         let evicted = entries.filter { !$0.isFavorite }
         entries.removeAll { !$0.isFavorite }
         let removed = evicted.count
-        notifyChange()
+        storeDidChange()
         notifyRemoval(evicted)
         persist("清理非收藏记录") { database in
             _ = try database.deleteNonFavorites()
@@ -411,52 +411,12 @@ final class HistoryStore {
         return freed
     }
 
-    // MARK: - 导出
-
-    /// 标准 CSV：字段含逗号/引号/换行时按 RFC 4180 加引号转义。
-    /// source 传 nil 导出全部；历史窗口传入当前筛选结果，做到「所见即所得」。
-    func exportCSV(_ source: [HistoryEntry]? = nil) -> String {
-        var lines = ["term,source,model,date,content"]
-        let formatter = ISO8601DateFormatter()
-        for entry in source ?? entries {
-            let fields = [
-                Self.csvField(entry.term),
-                entry.source,
-                entry.model ?? "",
-                formatter.string(from: entry.date),
-                Self.csvField(entry.content),
-            ]
-            lines.append(fields.joined(separator: ","))
-        }
-        return lines.joined(separator: "\n") + "\n"
-    }
-
-    /// Anki 导入格式：TSV（正面=词条，背面=释义，换行转 <br>）。source 语义同 exportCSV
-    func exportAnkiTSV(_ source: [HistoryEntry]? = nil) -> String {
-        (source ?? entries).map { entry in
-            let front = Self.tsvField(entry.term)
-            let back = Self.tsvField(entry.content)
-                .replacingOccurrences(of: "\n", with: "<br>")
-            return "\(front)\t\(back)"
-        }.joined(separator: "\n") + "\n"
-    }
-
-    /// CSV 字段转义：含逗号/引号/换行时用双引号包裹，内部引号翻倍
-    private static func csvField(_ raw: String) -> String {
-        guard raw.contains(",") || raw.contains("\"") || raw.contains("\n") else { return raw }
-        return "\"" + raw.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-    }
-
-    /// TSV 字段清洗：制表符替换为空格并去除首尾空白
-    private static func tsvField(_ raw: String) -> String {
-        raw.replacingOccurrences(of: "\t", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
     // MARK: - 通知
 
-    /// 广播变更（历史窗口订阅后实时刷新；调用方均在主线程）
-    private func notifyChange() {
+    /// 内存镜像已变化：先重建指纹索引（历史复用依赖它，必须在通知前完成），
+    /// 再广播变更（历史窗口订阅后实时刷新；调用方均在主线程）。
+    /// 导出序列化见 HistoryExporter.swift。
+    private func storeDidChange() {
         refreshReuseIndex()
         NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
     }

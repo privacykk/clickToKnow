@@ -20,12 +20,6 @@ final class HistoryRetentionTests: XCTestCase {
         super.tearDown()
     }
 
-    private func makeStore(retention: Int = HistoryRetention.defaultLimit) -> HistoryStore {
-        let store = HistoryStore(directory: directory, retention: { retention }, autostart: false)
-        store.prepareSynchronously()
-        return store
-    }
-
     private func add(_ store: HistoryStore, count: Int, prefix: String = "term") {
         for index in 0..<count {
             store.add(Interpretation(term: "\(prefix)-\(index)", content: "释义", source: .llm), model: nil)
@@ -34,7 +28,7 @@ final class HistoryRetentionTests: XCTestCase {
 
     /// 预估只统计超出上限的未收藏记录；收藏超限时不做任何删除
     func test_trimPreviewCountsOnlyNonFavorites() {
-        let store = makeStore()
+        let store = TestHelpers.makeStore(in: directory)
         add(store, count: 10, prefix: "a")
         for entry in store.entries.prefix(2) {
             store.toggleFavorite(id: entry.id)
@@ -54,7 +48,7 @@ final class HistoryRetentionTests: XCTestCase {
 
     /// 降低上限：只淘汰最旧的非收藏，收藏保留，磁盘与内存一致
     func test_applyRetentionLimitKeepsFavorites() {
-        let store = makeStore()
+        let store = TestHelpers.makeStore(in: directory)
         add(store, count: 10, prefix: "a")
         let oldest = store.entries.last!
         store.toggleFavorite(id: oldest.id)
@@ -67,14 +61,14 @@ final class HistoryRetentionTests: XCTestCase {
         XCTAssertEqual(store.entries.count, 5)
         XCTAssertTrue(store.entries.contains { $0.id == oldest.id }, "收藏不得被自动清理")
 
-        let reloaded = makeStore()
+        let reloaded = TestHelpers.makeStore(in: directory)
         XCTAssertEqual(reloaded.entries.count, 5)
         XCTAssertTrue(reloaded.entries.contains { $0.id == oldest.id })
     }
 
     /// 只清理非收藏：收藏原样保留
     func test_removeNonFavoritesKeepsFavorites() {
-        let store = makeStore()
+        let store = TestHelpers.makeStore(in: directory)
         add(store, count: 6)
         let favorite = store.entries[3]
         store.toggleFavorite(id: favorite.id)
@@ -85,7 +79,7 @@ final class HistoryRetentionTests: XCTestCase {
 
         XCTAssertEqual(removed, 5)
         XCTAssertEqual(store.entries.map(\.id), [favorite.id])
-        XCTAssertEqual(makeStore().entries.map(\.id), [favorite.id])
+        XCTAssertEqual(TestHelpers.makeStore(in: directory).entries.map(\.id), [favorite.id])
     }
 
     func test_retentionClampedToSupportedOptions() {
@@ -96,7 +90,7 @@ final class HistoryRetentionTests: XCTestCase {
 
     /// 备份清理只删迁移备份与损坏备份，不碰数据库、设置或用户导出文件
     func test_removeBackupsOnlyDeletesHistoryBackups() throws {
-        let store = makeStore()
+        let store = TestHelpers.makeStore(in: directory)
         store.add(Interpretation(term: "helm", content: "x", source: .llm), model: nil)
         store.flush()
 
@@ -122,7 +116,7 @@ final class HistoryRetentionTests: XCTestCase {
 
     /// 回收磁盘空间：完成回调带最新统计，记录数不变；空库也不会报错
     func test_reclaimDiskSpaceCompletesWithFreshStats() {
-        let store = makeStore()
+        let store = TestHelpers.makeStore(in: directory)
         add(store, count: 20)
         store.removeAll()
         store.flush()
