@@ -2,12 +2,19 @@ import AppKit
 
 /// 对选中内容提问的伴随面板：从释义弹窗的「提问」按钮打开，与释义弹窗并存。
 ///
+/// 形态是一段**多轮对话**：上方是对话记录（问题气泡 + 回答正文，可滚动），下方是输入区；
+/// 每次发送都会把已完成的往来回传给模型，后续提问能接着上文，而不是每轮从零开始。
+///
 /// 与 ResultPopover 的根本差别是焦点模型：输入框必须拿到键盘焦点。这里用 nonactivating 面板
 /// （与 Spotlight 同机制）在不激活本应用的前提下成为 key window，原应用仍在前台，
 /// 关闭后无需把焦点还回去，也不会打断用户正在操作的窗口。
 ///
 /// 请求由本面板自管（关闭即 cancel），不走 QuerySession 代际——它是对已有释义的追问，
-/// 不与释义查询竞争同一个弹窗；但释义弹窗关闭时 AppDelegate 会一并关闭本面板。
+/// 不与释义查询竞争同一个弹窗。对话本身是独立的：释义弹窗关闭不会连带关掉这里
+/// （素材随首次打开时的 Input 一起持有），只有新查询 / 配置变更才由 AppDelegate 收口关闭。
+///
+/// 文件分工：本文件只放控制器与尺寸常量；定位算法见 FollowUpPlacement.swift，
+/// 自绘视图与容器见 FollowUpPanelViews.swift。
 @MainActor
 final class FollowUpPanel: NSObject {
     /// 一次追问所需的全部输入：选中文本、上下文、展示信息与请求执行者
@@ -41,15 +48,17 @@ final class FollowUpPanel: NSObject {
     private let inputBox = InputBox()
     private let chipFlow = ChipFlowView()
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
-    private let scrollView = NSScrollView()
-    private let textView = NSTextView()
+    /// 对话记录（问题气泡靠右、回答左对齐铺满，整体可滚动）
+    private let transcript = ChatTranscriptView()
     private let sendButton = PrimaryButton(title: "发送")
     /// 输入区固定高度（buildViews 里创建）
     private var inputHeightConstraint: NSLayoutConstraint!
-    /// 结果区高度：按内容测得，上限 maxResultHeight
-    private var resultHeight: NSLayoutConstraint!
+    /// 对话记录区高度：固定值，新回答在区内滚动而不是把窗口越撑越高
+    private var transcriptHeightConstraint: NSLayoutConstraint!
 
     private var input: Input?
+    /// 已完成的对话轮次（只含成功轮次），下一问连同它一起回传给模型
+    private var history: [FollowUpTurn] = []
     private var requestTask: Task<Void, Never>?
     /// 请求代际：再次发送时递增，旧请求的增量/结果一律丢弃
     private var requestGeneration = 0
@@ -106,7 +115,7 @@ final class FollowUpPanel: NSObject {
         backdrop.blendingMode = .behindWindow
         backdrop.state = .active
         backdrop.wantsLayer = true
-        backdrop.layer?.cornerRadius = 12
+        backdrop.layer?.cornerRadius = CTKRadius.card
         backdrop.layer?.masksToBounds = true
         backdrop.layer?.borderWidth = 0.5
         backdrop.layer?.borderColor = NSColor.separatorColor.cgColor
@@ -121,7 +130,7 @@ final class FollowUpPanel: NSObject {
         stack.detachesHiddenViews = true
         stack.translatesAutoresizingMaskIntoConstraints = false
 
-        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        titleLabel.font = .systemFont(ofSize: CTKFont.title, weight: .semibold)
         titleLabel.alignment = .left
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.setContentHuggingPriority(.required, for: .horizontal)
@@ -130,7 +139,7 @@ final class FollowUpPanel: NSObject {
         closeButton.toolTip = "关闭"
 
         // 模型名是次要信息：贴标题下方 2pt，左对齐，字号小于标题
-        subtitleLabel.font = .systemFont(ofSize: 12)
+        subtitleLabel.font = .systemFont(ofSize: CTKFont.secondary)
         subtitleLabel.textColor = .secondaryLabelColor
         subtitleLabel.alignment = .left
         subtitleLabel.lineBreakMode = .byTruncatingTail
@@ -173,29 +182,14 @@ final class FollowUpPanel: NSObject {
             equalToConstant: FollowUpPanelMetrics.inputHeight
         )
 
-        statusLabel.font = .systemFont(ofSize: 12)
+        statusLabel.font = .systemFont(ofSize: CTKFont.secondary)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.isHidden = true
 
-        textView.isEditable = false
-        textView.isSelectable = true
-        textView.drawsBackground = false
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.textContainerInset = .zero
-        textView.textContainer?.lineFragmentPadding = 0
-        textView.textContainer?.widthTracksTextView = false
-        let contentWidth = FollowUpPanelMetrics.contentWidth
-        textView.textContainer?.containerSize = NSSize(width: contentWidth, height: .greatestFiniteMagnitude)
-        scrollView.hasVerticalScroller = true
-        scrollView.autohidesScrollers = true
-        // 叠加式滚动条：不占正文宽度，否则测高用的宽度与实际换行宽度差一条滚动条，会多出空白
-        scrollView.scrollerStyle = .overlay
-        scrollView.drawsBackground = false
-        scrollView.borderType = .noBorder
-        scrollView.documentView = textView
-        scrollView.isHidden = true
-        resultHeight = scrollView.heightAnchor.constraint(equalToConstant: 0)
+        // 对话区高度固定：问答都在区内滚动，窗口本身不随回答长度呼吸
+        transcriptHeightConstraint = transcript.heightAnchor.constraint(
+            equalToConstant: FollowUpPanelMetrics.transcriptHeight
+        )
 
         sendButton.target = self
         sendButton.action = #selector(sendFromButton)
@@ -205,15 +199,16 @@ final class FollowUpPanel: NSObject {
         footer.alignment = .centerY
         footer.views[0].setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        for view in [header, inputBox, chipFlow, statusLabel, scrollView, footer] {
+        // 自上而下：标题 → 对话记录 → 状态 → 快捷词 → 输入框 → 发送
+        for view in [header, transcript, statusLabel, chipFlow, inputBox, footer] {
             stack.addArrangedSubview(view)
         }
-        // 分层间距：头部→输入框→快捷词逐级收紧，状态与结果区前留白
+        // 分层间距：头部→对话区→输入区逐级收紧
         stack.setCustomSpacing(10, after: header)
-        stack.setCustomSpacing(10, after: inputBox)
-        stack.setCustomSpacing(8, after: chipFlow)
+        stack.setCustomSpacing(8, after: transcript)
         stack.setCustomSpacing(8, after: statusLabel)
-        stack.setCustomSpacing(12, after: scrollView)
+        stack.setCustomSpacing(6, after: chipFlow)
+        stack.setCustomSpacing(8, after: inputBox)
 
         root.addSubview(backdrop)
         root.addSubview(stack)
@@ -233,7 +228,7 @@ final class FollowUpPanel: NSObject {
                 equalTo: root.topAnchor, constant: FollowUpPanelMetrics.topInset
             ),
             inputHeightConstraint,
-            resultHeight,
+            transcriptHeightConstraint,
         ])
     }
 
@@ -251,7 +246,9 @@ final class FollowUpPanel: NSObject {
         inputTextView.undoManager?.removeAllActions()
         subtitleLabel.stringValue = input.modelName
         rebuildChips(input.shortcuts)
-        renderResult(nil)
+        // 新一次查询：上一段对话与它的素材一起作废，从空对话重新开始
+        history.removeAll()
+        transcript.reset()
         setStatus(nil)
         updateSendButton()
         // 新一轮追问重新贴回释义弹窗旁，不继承上一次拖动的位置
@@ -378,13 +375,21 @@ final class FollowUpPanel: NSObject {
         closeRequest() // 再次发送：旧请求立即断连而非仅丢弃结果
         requestGeneration += 1
         let generation = requestGeneration
+        // 本轮请求带上的历史：只取最近若干轮成功往来，失败轮次不进数组
+        let turns = FollowUpPrompt.historyForRequest(history)
         isSending = true
         updateSendButton()
-        renderResult(nil)
         setStatus("回答中…")
+        clearInput()
+
+        // 先把提问与回答占位挂进对话记录，再开始流式输出：用户立刻能看到自己发了什么
+        transcript.appendQuestion(question)
+        let answerView = transcript.beginAnswer()
 
         let coalescer = StreamingCoalescer { [weak self] partial in
-            self?.renderResult(partial)
+            guard let self, self.requestGeneration == generation else { return }
+            answerView.render(markdown: partial)
+            self.transcript.scrollToBottom()
         }
         requestTask = Task { [weak self] in
             guard let self else { return }
@@ -392,17 +397,23 @@ final class FollowUpPanel: NSObject {
                 let result: Interpretation
                 if input.streams, let streaming = input.asker as? any StreamingFollowUpAsking {
                     result = try await streaming.askStreaming(
-                        question, about: input.selectedText, context: input.context
+                        question, about: input.selectedText, context: input.context,
+                        history: turns
                     ) { [weak self] partial in
                         guard let self, self.requestGeneration == generation, !Task.isCancelled else { return }
                         coalescer.push(partial)
                     }
                     coalescer.flush()
                 } else {
-                    result = try await input.asker.ask(question, about: input.selectedText, context: input.context)
+                    result = try await input.asker.ask(
+                        question, about: input.selectedText, context: input.context, history: turns
+                    )
                 }
                 guard self.requestGeneration == generation else { return }
-                self.renderResult(result.content)
+                answerView.render(markdown: result.content)
+                // 成功轮次才进对话历史：失败的回答不能当作上文回传给模型
+                self.history.append(FollowUpTurn(question: question, answer: result.content))
+                self.transcript.scrollToBottom()
                 self.setStatus(nil)
                 self.onAnswered?(question, result)
             } catch is CancellationError {
@@ -416,6 +427,8 @@ final class FollowUpPanel: NSObject {
                     Log.llm.error("追问失败：\(type(of: error))")
                 }
                 let message = (error as? InterpretationError)?.userMessage ?? error.localizedDescription
+                answerView.renderError(message)
+                self.transcript.scrollToBottom()
                 self.setStatus("未能回答：\(message)", isError: true)
             }
             if self.requestGeneration == generation {
@@ -424,6 +437,15 @@ final class FollowUpPanel: NSObject {
                 self.updateSendButton()
             }
         }
+    }
+
+    /// 发送后清空输入区（问题已经以气泡形式留在对话里；失败可从气泡原文重发）
+    private func clearInput() {
+        let textView = inputBox.textView
+        textView.string = ""
+        textView.needsDisplay = true
+        textView.undoManager?.removeAllActions()
+        updateSendButton()
     }
 
     /// 状态行：加载中 / 错误（红）；nil 即隐藏
@@ -436,26 +458,6 @@ final class FollowUpPanel: NSObject {
         statusLabel.stringValue = text
         statusLabel.textColor = isError ? .systemRed : .secondaryLabelColor
         statusLabel.isHidden = false
-        resizePanel()
-    }
-
-    /// 渲染回答（Markdown）：按宽度测高，超出上限转滚动；nil 即收起结果区
-    private func renderResult(_ partial: String?) {
-        guard let partial else {
-            scrollView.isHidden = true
-            resultHeight.constant = 0
-            resizePanel()
-            return
-        }
-        let textWidth = FollowUpPanelMetrics.contentWidth
-        textView.textContainer?.containerSize = NSSize(width: textWidth, height: .greatestFiniteMagnitude)
-        textView.textStorage?.setAttributedString(MarkdownRenderer.render(partial))
-        textView.layoutManager?.ensureLayout(for: textView.textContainer!)
-        let used = textView.layoutManager!.usedRect(for: textView.textContainer!)
-        let fullHeight = max(ceil(used.height) + 2, 20)
-        textView.frame = NSRect(x: 0, y: 0, width: textWidth, height: fullHeight)
-        resultHeight.constant = min(fullHeight, FollowUpPanelMetrics.maxResultHeight)
-        scrollView.isHidden = false
         resizePanel()
     }
 
@@ -538,9 +540,9 @@ enum FollowUpPanelMetrics {
     static let bottomInset: CGFloat = 16
     /// 输入区固定高度：约三行，超出在框内滚动
     static let inputHeight: CGFloat = 72
-    /// 结果区上限：超过转滚动，避免长回答把面板顶出屏幕
-    static let maxResultHeight: CGFloat = 320
-    /// 正文可用宽度（输入区与回答区都按它排版 / 测高）
+    /// 对话记录区高度：固定高度 + 内部滚动，问答再长也不会把窗口顶出屏幕
+    static let transcriptHeight: CGFloat = 300
+    /// 正文可用宽度（输入区与对话区都按它排版 / 测高）
     static var contentWidth: CGFloat { width - inset * 2 }
 }
 
@@ -591,31 +593,6 @@ enum ChipFlowMetrics {
     }
 }
 
-/// 面板定位算法（纯函数，单测覆盖）：优先贴在释义弹窗右侧顶对齐，放不下改到左侧，
-/// 再放不下落到下方；三种情况最后整体 clamp 进屏幕可视区。
-enum FollowUpPlacement {
-    /// 面板与释义弹窗的间距、与屏幕边缘的留白
-    static let gap: CGFloat = 12
-    static let screenInset: CGFloat = 8
-
-    static func origin(size: NSSize, anchor: NSRect, screen: NSRect) -> NSPoint {
-        var x = anchor.maxX + gap
-        var y = anchor.maxY - size.height
-        if x + size.width > screen.maxX - screenInset {
-            x = anchor.minX - gap - size.width
-        }
-        if x < screen.minX + screenInset {
-            x = anchor.minX
-            y = anchor.minY - gap - size.height
-        }
-        x = min(x, screen.maxX - size.width - screenInset)
-        y = min(y, screen.maxY - size.height - screenInset)
-        x = max(x, screen.minX + screenInset)
-        y = max(y, screen.minY + screenInset)
-        return NSPoint(x: x, y: y)
-    }
-}
-
 /// 输入框委托：⏎ 发送、⇧⏎ 换行（实现在 FollowUpPanel 主体内）
 extension FollowUpPanel: NSTextViewDelegate {}
 
@@ -625,508 +602,9 @@ private final class KeyablePanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-/// 横向栈里撑开按钮组的弹性空白
+/// 横向栈里撑开按钮组的弹性空白。
+/// 留在本文件而非 FollowUpPanelViews.swift：ResultPopover.swift 已有同名文件私有类型，
+/// 提为 internal 会与之重名冲突。
 private final class NonDraggableSpacer: NSView {
     override var intrinsicContentSize: NSSize { NSSize(width: 1, height: 1) }
-}
-
-/// 头部（标题 / 模型名 / 关闭）容器，同时是整个面板最容易抓到的拖动把手。
-///
-/// 面板是 borderless nonactivating 窗口，没有系统标题栏可拖；只在窗口背景上拖动时，
-/// 用户会以为「面板固定在原地」。这里显式接管按下事件走 `performDrag`，
-/// 保证只有文字和按钮的位置也能拖，且不依赖窗口背景拖动是否生效。
-private final class HeaderView: NSView {
-    /// 拖动开始 / 结束（面板据此区分「点了一下」与真的移动过）
-    var onDragBegan: (() -> Void)?
-    var onDragEnded: (() -> Void)?
-
-    /// 自己接管按下，不交给 AppKit 的背景拖动
-    override var mouseDownCanMoveWindow: Bool { false }
-
-    /// 标题与模型名是 NSTextField（NSControl 子类），默认会把按下事件吞掉，
-    /// 导致「按住标题拖不动」。除关闭按钮外一律由本视图接管，整条头部都能拖
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        guard let hit = super.hitTest(point) else { return nil }
-        return hit is NSButton ? hit : self
-    }
-
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        addCursorRect(bounds, cursor: .openHand)
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        onDragBegan?()
-        window?.performDrag(with: event)
-        onDragEnded?()
-    }
-}
-
-/// 面板根视图：卡片空白处按住即可拖动窗口。
-///
-/// 不依赖 `NSView.mouseDownCanMoveWindow` 的默认实现——它对非不透明视图不保证返回 true，
-/// 而这里的根视图本身没有背景，默认值一旦是 false，用户就会觉得「这个面板根本拖不动」。
-private final class PanelRootView: NSView {
-    override var mouseDownCanMoveWindow: Bool { true }
-}
-
-/// 版式容器：行与行之间的空白也能拖动窗口。
-/// 输入区、头部、按钮与 chip 各自接管自己的点击，不受这里影响。
-private final class DraggableStackView: NSStackView {
-    override var mouseDownCanMoveWindow: Bool { true }
-}
-
-/// 材质背景只是外观层：命中测试返回 nil，点击穿透到根视图，避免它把背景拖动吃掉
-private final class PassthroughVisualEffectView: NSVisualEffectView {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-}
-
-/// 动态系统色写进 CALayer 前必须按当前外观解析：CGColor 取出来之后就不再随亮暗切换变化
-private extension NSColor {
-    func resolvedCGColor(for appearance: NSAppearance) -> CGColor {
-        var resolved = cgColor
-        appearance.performAsCurrentDrawingAppearance { resolved = cgColor }
-        return resolved
-    }
-}
-
-/// 把「我拿到了 / 失去了键盘焦点」转成闭包回调，供外层容器切换描边。
-///
-/// 容器自己无法可靠判断焦点（`window.firstResponder` 在面板重开、窗口失活时并不同步），
-/// 而 NSTextView 的 responder 切换是准确时序点，直接在这里上报。
-///
-/// 占位文字也在这里画：`placeholderAttributedString` 是 NSTextField 的 API，
-/// NSTextView 没有等价属性，只能在空文本时自绘一层，位置与 `textContainerInset` 对齐。
-private final class FocusReportingTextView: NSTextView {
-    var onFocusChange: ((Bool) -> Void)?
-    /// 空文本时绘制的占位文案（命名避开 NSTextView 自身的 `placeholder` 符号）
-    var placeholderText: String? {
-        didSet { needsDisplay = true }
-    }
-
-    override func becomeFirstResponder() -> Bool {
-        guard super.becomeFirstResponder() else { return false }
-        onFocusChange?(true)
-        return true
-    }
-
-    override func resignFirstResponder() -> Bool {
-        guard super.resignFirstResponder() else { return false }
-        onFocusChange?(false)
-        return true
-    }
-
-    override func didChangeText() {
-        super.didChangeText()
-        // 输入清空后要被重绘一次，占位文字才会重新出现
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        guard string.isEmpty, let placeholderText else { return }
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byWordWrapping
-        let insets = textContainerInset
-        let rect = NSRect(
-            x: insets.width,
-            y: insets.height,
-            width: max(bounds.width - insets.width * 2, 0),
-            height: max(bounds.height - insets.height * 2, 0)
-        )
-        (placeholderText as NSString).draw(in: rect, withAttributes: [
-            .font: font ?? NSFont.systemFont(ofSize: 14),
-            .foregroundColor: NSColor.placeholderTextColor,
-            .paragraphStyle: paragraph,
-        ])
-    }
-}
-
-/// 输入区容器：圆角矩形描边 + 内嵌 NSTextView。
-///
-/// 为什么不用 NSTextField：`roundedBezel` 是为单行设计的，一拉高就画成左右大圆角的拉伸胶囊、
-/// 右下带硬阴影，并沿用系统粗焦点环；关掉焦点环后连聚焦反馈也没有了。
-/// 这里用容器 layer 自绘描边（聚焦时换强调色），内边距交给 `textContainerInset`。
-private final class InputBox: NSView {
-    /// 输入正文（面板读它取问题、写它填快捷词）
-    let textView = FocusReportingTextView()
-    private let scrollView = NSScrollView()
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-        layer?.cornerRadius = 10
-        layer?.masksToBounds = true
-
-        let width = FollowUpPanelMetrics.contentWidth
-        textView.frame = NSRect(x: 0, y: 0, width: width, height: FollowUpPanelMetrics.inputHeight)
-        textView.minSize = NSSize(width: 0, height: 0)
-        textView.maxSize = NSSize(
-            width: CGFloat.greatestFiniteMagnitude,
-            height: CGFloat.greatestFiniteMagnitude
-        )
-        textView.isRichText = false
-        textView.importsGraphics = false
-        textView.drawsBackground = false
-        textView.font = .systemFont(ofSize: 14)
-        textView.textContainerInset = NSSize(width: 10, height: 8)
-        textView.textContainer?.lineFragmentPadding = 0
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.autoresizingMask = [.width]
-        textView.textContainer?.widthTracksTextView = true
-        textView.textContainer?.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
-        textView.focusRingType = .none
-        textView.isContinuousSpellCheckingEnabled = true
-        textView.allowsUndo = true
-        textView.placeholderText = "提问，或描述想要的修改…"
-        textView.setAccessibilityLabel("提问内容")
-        textView.onFocusChange = { [weak self] _ in self?.applyAppearance() }
-
-        scrollView.borderType = .noBorder
-        scrollView.drawsBackground = false
-        scrollView.hasVerticalScroller = true
-        scrollView.autohidesScrollers = true
-        // 叠加式滚动条：出现时不挤占正文宽度，避免换行位置在滚动条出现前后跳动
-        scrollView.scrollerStyle = .overlay
-        scrollView.documentView = textView
-        scrollView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(scrollView)
-        NSLayoutConstraint.activate([
-            scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            scrollView.topAnchor.constraint(equalTo: topAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
-        applyAppearance()
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
-
-    /// 不参与窗口背景拖动：点输入区空白应聚焦输入框，而不是把整个面板拖走
-    override var mouseDownCanMoveWindow: Bool { false }
-
-    override func mouseDown(with event: NSEvent) {
-        // 点在描边与文字之间的内边距上也要能把光标放进输入框
-        window?.makeFirstResponder(textView)
-    }
-
-    /// 填充用 `controlBackgroundColor`：亮色下是一块干净的白底输入区，
-    /// 暗色下比 popover 材质略亮，比叠在粗体色上的 quaternary 更稳定
-    private func applyAppearance() {
-        let focused = textView.window?.firstResponder === textView
-        layer?.backgroundColor = NSColor.controlBackgroundColor.resolvedCGColor(for: effectiveAppearance)
-        layer?.borderColor = (focused ? NSColor.controlAccentColor : NSColor.separatorColor)
-            .resolvedCGColor(for: effectiveAppearance)
-        layer?.borderWidth = focused ? 1.5 : 1
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        applyAppearance()
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        applyAppearance()
-    }
-}
-
-/// 快捷词胶囊。
-///
-/// 为什么自绘：NSButton 的 rounded bezel 绘制矩形与 `intrinsicContentSize` 不一致——
-/// 按 intrinsic 摆放时文字被截断（「解释这段…」），按钮外框又比可见胶囊宽（间距看着变大）。
-/// 自绘后「文字宽 + 固定内边距」就是尺寸，布局与绘制用同一份数值，不会再错位。
-private final class ChipControl: NSControl {
-    /// 胶囊高度（也是圆角半径的两倍：两端半圆）
-    static let height: CGFloat = 24
-    /// 文字左右内边距
-    private static let horizontalPadding: CGFloat = 12
-    private static let font = NSFont.systemFont(ofSize: 12)
-
-    private let text: String
-    private var isPressed = false {
-        didSet { needsDisplay = true }
-    }
-    private var isHovering = false {
-        didSet { needsDisplay = true }
-    }
-    private var trackingArea: NSTrackingArea?
-
-    init(title: String) {
-        text = title
-        super.init(frame: .zero)
-        setAccessibilityRole(.button)
-        setAccessibilityLabel(title)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
-
-    override var intrinsicContentSize: NSSize {
-        NSSize(width: ceil(textWidth) + Self.horizontalPadding * 2, height: Self.height)
-    }
-
-    private var textWidth: CGFloat {
-        (text as NSString).size(withAttributes: [.font: Self.font]).width
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        // 悬停 / 按下都加深一档，让可点击性在没有边框的胶囊上也看得见
-        let fill = isPressed || isHovering ? NSColor.tertiaryLabelColor : NSColor.quaternaryLabelColor
-        fill.setFill()
-        NSBezierPath(
-            roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
-            xRadius: bounds.height / 2,
-            yRadius: bounds.height / 2
-        ).fill()
-
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.alignment = .center
-        // 正常情况宽度由文字决定，恰好够画；只有单个 chip 宽过容器（被 clamp）时才截断
-        paragraph.lineBreakMode = bounds.width + 0.5 < intrinsicContentSize.width
-            ? .byTruncatingTail : .byClipping
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: Self.font,
-            .foregroundColor: NSColor.labelColor,
-            .paragraphStyle: paragraph,
-        ]
-        let lineHeight = ceil(Self.font.ascender - Self.font.descender)
-        let textRect = NSRect(
-            x: Self.horizontalPadding,
-            y: (bounds.height - lineHeight) / 2,
-            width: max(bounds.width - Self.horizontalPadding * 2, 0),
-            height: lineHeight
-        )
-        (text as NSString).draw(in: textRect, withAttributes: attributes)
-    }
-
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        addCursorRect(bounds, cursor: .pointingHand)
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let trackingArea { removeTrackingArea(trackingArea) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
-    override func mouseEntered(with event: NSEvent) { isHovering = true }
-    override func mouseExited(with event: NSEvent) { isHovering = false }
-
-    // 自绘控件的按下反馈要自己管：按下高亮、拖出取消、在胶囊内松开才触发动作
-    override func mouseDown(with event: NSEvent) {
-        guard isEnabled else { return }
-        isPressed = true
-    }
-
-    override func mouseDragged(with event: NSEvent) {
-        isPressed = bounds.contains(convert(event.locationInWindow, from: nil))
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        isPressed = false
-        if bounds.contains(convert(event.locationInWindow, from: nil)) {
-            sendAction(action, to: target)
-        }
-    }
-}
-
-/// 快捷词的流式容器：按容器宽度自动换行，高度随行数变化（通过高度约束告知外层布局）
-private final class ChipFlowView: NSView {
-    private var chips: [ChipControl] = []
-    private let spacing: CGFloat = 8
-    private var heightConstraint: NSLayoutConstraint!
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        translatesAutoresizingMaskIntoConstraints = false
-        heightConstraint = heightAnchor.constraint(equalToConstant: 0)
-        heightConstraint.isActive = true
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
-
-    func addChip(_ chip: ChipControl) {
-        chips.append(chip)
-        chip.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(chip)
-        needsLayout = true
-    }
-
-    /// 清空已有按钮（重新打开面板时按最新配置重建）
-    func removeAll() {
-        for chip in chips { chip.removeFromSuperview() }
-        chips = []
-        // 空列表时 layout 会提前返回，高度必须在这里收回 0，否则上一轮的空白行还占着位置
-        heightConstraint.constant = 0
-        needsLayout = true
-    }
-
-    override func layout() {
-        super.layout()
-        guard bounds.width > 0, !chips.isEmpty else { return }
-        // 高度约束与摆放共用同一份纯逻辑，避免两处换行算法漂移
-        let metrics = ChipFlowMetrics.layout(
-            sizes: chips.map(\.intrinsicContentSize), width: bounds.width, spacing: spacing
-        )
-        if abs(heightConstraint.constant - metrics.height) > 0.5 {
-            heightConstraint.constant = metrics.height
-        }
-        for (chip, frame) in zip(chips, metrics.frames) {
-            chip.frame = frame
-        }
-    }
-}
-
-/// 图标按钮（关闭 ×）：符号按钮默认没有悬停反馈，这里补一层 layer 圆底，
-/// 并统一符号点径与着色，避免系统默认把 × 画成粗黑字符。
-private final class IconButton: NSButton {
-    private var trackingArea: NSTrackingArea?
-    private var isHovering = false {
-        didSet { applyHoverBackground() }
-    }
-
-    init(symbol: String, accessibilityDescription: String?) {
-        super.init(frame: .zero)
-        isBordered = false
-        image = NSImage(systemSymbolName: symbol, accessibilityDescription: accessibilityDescription)
-        imagePosition = .imageOnly
-        imageScaling = .scaleProportionallyDown
-        symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
-        contentTintColor = .secondaryLabelColor
-        setAccessibilityLabel(accessibilityDescription)
-        wantsLayer = true
-        layer?.cornerRadius = 10
-        layer?.masksToBounds = true
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
-
-    override var intrinsicContentSize: NSSize { NSSize(width: 20, height: 20) }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let trackingArea { removeTrackingArea(trackingArea) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
-    override func mouseEntered(with event: NSEvent) { isHovering = true }
-    override func mouseExited(with event: NSEvent) { isHovering = false }
-
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        addCursorRect(bounds, cursor: .pointingHand)
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        applyHoverBackground()
-    }
-
-    private func applyHoverBackground() {
-        guard isHovering else {
-            layer?.backgroundColor = nil
-            return
-        }
-        layer?.backgroundColor = NSColor.quaternaryLabelColor.resolvedCGColor(for: effectiveAppearance)
-    }
-}
-
-/// 发送按钮（面板唯一主动作）。
-///
-/// 为什么不直接用 NSButton：着色 bezel（`bezelColor = .controlAccentColor`）在 Sonoma 风格下
-/// 画成淡色底 + 深色字，`attributedTitle` 的白字不被采用，主次看不出来。
-/// 自绘强调色实心圆角 + 白字，禁用态降为系统禁用色。
-private final class PrimaryButton: NSButton {
-    private static let font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-    /// 文字左右内边距 / 上下内边距
-    private static let horizontalPadding: CGFloat = 16
-    private static let verticalPadding: CGFloat = 6
-    private var isPressed = false {
-        didSet { needsDisplay = true }
-    }
-
-    init(title: String) {
-        super.init(frame: .zero)
-        self.title = title
-        isBordered = false
-        wantsLayer = true
-        setAccessibilityLabel(title)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
-
-    override var isEnabled: Bool {
-        didSet { needsDisplay = true }
-    }
-
-    override var intrinsicContentSize: NSSize {
-        let textWidth = ceil((title as NSString).size(withAttributes: [.font: Self.font]).width)
-        let lineHeight = ceil(Self.font.ascender - Self.font.descender)
-        return NSSize(
-            width: textWidth + Self.horizontalPadding * 2,
-            height: lineHeight + Self.verticalPadding * 2
-        )
-    }
-
-    /// 跟踪与 sendAction 仍交给 NSButton，只借它包住按下区间给自己加深底色
-    override func mouseDown(with event: NSEvent) {
-        isPressed = true
-        super.mouseDown(with: event)
-        isPressed = false
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let fill: NSColor
-        if !isEnabled {
-            fill = NSColor.quaternaryLabelColor
-        } else if isPressed {
-            fill = NSColor.controlAccentColor.withSystemEffect(.pressed)
-        } else {
-            fill = NSColor.controlAccentColor
-        }
-        fill.setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
-
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.alignment = .center
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: Self.font,
-            .foregroundColor: isEnabled ? NSColor.white : NSColor.disabledControlTextColor,
-            .paragraphStyle: paragraph,
-        ]
-        let lineHeight = ceil(Self.font.ascender - Self.font.descender)
-        let textRect = NSRect(
-            x: Self.horizontalPadding,
-            y: (bounds.height - lineHeight) / 2,
-            width: max(bounds.width - Self.horizontalPadding * 2, 0),
-            height: lineHeight
-        )
-        (title as NSString).draw(in: textRect, withAttributes: attributes)
-    }
-
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        if isEnabled { addCursorRect(bounds, cursor: .pointingHand) }
-    }
 }

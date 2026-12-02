@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 
 @testable import ClickToKnow
@@ -90,11 +91,64 @@ final class FollowUpPanelMetricsTests: XCTestCase {
         XCTAssertEqual(FollowUpPanelMetrics.topInset, 16)
         XCTAssertEqual(FollowUpPanelMetrics.bottomInset, 16)
         XCTAssertEqual(FollowUpPanelMetrics.inputHeight, 72)
-        XCTAssertEqual(FollowUpPanelMetrics.maxResultHeight, 320)
+        XCTAssertEqual(FollowUpPanelMetrics.transcriptHeight, 300)
     }
 
     /// 正文宽度 = 面板宽 - 左右留白（输入区与回答区排版都依赖它）
     func testContentWidth() {
         XCTAssertEqual(FollowUpPanelMetrics.contentWidth, 424, accuracy: 0.01)
+    }
+}
+
+/// 对话气泡尺寸（纯函数）：短句单行、长句折行、超宽夹到比例上限、空文本仍占一行高。
+/// 气泡是手写 frame 排版，尺寸算错就会「文字被气泡裁掉 / 气泡横穿整个对话区」。
+final class ChatBubbleMetricsTests: XCTestCase {
+    private let maxWidth: CGFloat = 400
+
+    /// 短句：文字区宽度要比 NSString 裸测量宽（覆盖 NSTextField 的折行阈值），高度 = 一行 + 上下内边距
+    func testShortTextStaysSingleLine() {
+        let text = "为什么？"
+        let bareWidth = ceil((text as NSString).size(withAttributes: [.font: ChatBubbleMetrics.font]).width)
+        let size = ChatBubbleMetrics.size(for: text, maxWidth: maxWidth)
+        XCTAssertGreaterThan(
+            size.width - ChatBubbleMetrics.padding.width * 2,
+            bareWidth,
+            "文字区宽度必须覆盖 NSTextField 的实际单行需求，否则最后几个字会折行后被高度裁掉"
+        )
+        let lineHeight = ceil(ChatBubbleMetrics.font.ascender - ChatBubbleMetrics.font.descender)
+        XCTAssertEqual(size.height, lineHeight + ChatBubbleMetrics.padding.height * 2, accuracy: 0.01)
+    }
+
+    /// 回归：中文长句曾因气泡宽度恰好等于 NSString 裸测量而折行，末尾两个字被整行裁掉
+    func testBubbleWidthFitsRealSingleLineMeasurement() {
+        let text = "这个开发工具怎么样，有什么功能值得使用"
+        let size = ChatBubbleMetrics.size(for: text, maxWidth: 408)
+        let textWidth = size.width - ChatBubbleMetrics.padding.width * 2
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.font = ChatBubbleMetrics.font
+        label.maximumNumberOfLines = 0
+        label.lineBreakMode = .byWordWrapping
+        let bounds = NSRect(x: 0, y: 0, width: textWidth, height: 10_000)
+        let measured = label.cell!.cellSize(forBounds: bounds)
+        let lineHeight = ceil(ChatBubbleMetrics.font.ascender - ChatBubbleMetrics.font.descender)
+        XCTAssertEqual(measured.height, lineHeight, accuracy: 0.01, "气泡文字区应容纳整句单行")
+        XCTAssertGreaterThanOrEqual(size.height, measured.height + ChatBubbleMetrics.padding.height * 2)
+    }
+
+    /// 长句：宽度夹到比例上限，高度随折行增长
+    func testLongTextWrapsAtRatioLimit() {
+        let text = String(repeating: "多轮追问的上下文也要回传给模型。", count: 20)
+        let size = ChatBubbleMetrics.size(for: text, maxWidth: maxWidth)
+        XCTAssertEqual(size.width, floor(maxWidth * ChatBubbleMetrics.maxWidthRatio), accuracy: 0.01)
+        let singleLine = ChatBubbleMetrics.size(for: "短句", maxWidth: maxWidth).height
+        XCTAssertGreaterThan(size.height, singleLine, "折行后应比单行高")
+    }
+
+    /// 空文本：仍按一行高 + 内边距给尺寸，不允许出现 0 高气泡
+    func testEmptyTextKeepsOneLineHeight() {
+        let size = ChatBubbleMetrics.size(for: "", maxWidth: maxWidth)
+        let lineHeight = ceil(ChatBubbleMetrics.font.ascender - ChatBubbleMetrics.font.descender)
+        XCTAssertEqual(size.height, lineHeight + ChatBubbleMetrics.padding.height * 2, accuracy: 0.01)
+        XCTAssertEqual(size.width, ChatBubbleMetrics.padding.width * 2, accuracy: 0.01, "空文本只占内边距宽度")
     }
 }
