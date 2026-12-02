@@ -41,11 +41,14 @@ final class OpenAIResponsesProvider: StreamingInterpretationProvider, StreamingF
         return try await stream(request, term: text, onDelta: onDelta)
     }
 
-    func ask(_ question: String, about text: String, context: String?) async throws -> Interpretation {
+    func ask(
+        _ question: String, about text: String, context: String?, history: [FollowUpTurn]
+    ) async throws -> Interpretation {
         let data = try await send(
             body: queryBody(
                 system: config.followUpSystemPrompt,
                 user: FollowUpPrompt.userPrompt(question: question, about: text, context: context),
+                history: history,
                 stream: false
             ),
             timeout: nil
@@ -54,13 +57,17 @@ final class OpenAIResponsesProvider: StreamingInterpretationProvider, StreamingF
     }
 
     func askStreaming(
-        _ question: String, about text: String, context: String?,
+        _ question: String,
+        about text: String,
+        context: String?,
+        history: [FollowUpTurn],
         onDelta: @escaping @MainActor (String) -> Void
     ) async throws -> Interpretation {
         let request = try makeRequest(
             body: queryBody(
                 system: config.followUpSystemPrompt,
                 user: FollowUpPrompt.userPrompt(question: question, about: text, context: context),
+                history: history,
                 stream: true
             ),
             timeout: nil
@@ -101,12 +108,28 @@ final class OpenAIResponsesProvider: StreamingInterpretationProvider, StreamingF
         }, onDelta: onDelta)
     }
 
-    /// 对话请求体：instructions 顶层替代 system message；释义与追问只差两段文本
-    private func queryBody(system: String, user: String, stream: Bool) -> [String: Any] {
-        [
+    /// 对话请求体：instructions 顶层替代 system message。
+    /// 有历史时 input 传消息数组（Responses 的 input item 同样接受 role + content），
+    /// 空历史保持纯字符串，与既有请求形态完全一致。
+    private func queryBody(
+        system: String, user: String, history: [FollowUpTurn] = [], stream: Bool
+    ) -> [String: Any] {
+        let input: Any
+        if history.isEmpty {
+            input = user
+        } else {
+            var messages: [[String: String]] = []
+            for turn in history {
+                messages.append(["role": "user", "content": turn.question])
+                messages.append(["role": "assistant", "content": turn.answer])
+            }
+            messages.append(["role": "user", "content": user])
+            input = messages
+        }
+        return [
             "model": config.model,
             "instructions": system,
-            "input": user,
+            "input": input,
             "temperature": 0.2,
             "stream": stream
         ]

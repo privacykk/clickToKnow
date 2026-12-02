@@ -39,11 +39,14 @@ final class GeminiProvider: StreamingInterpretationProvider, StreamingFollowUpAs
         return try await stream(request, term: text, onDelta: onDelta)
     }
 
-    func ask(_ question: String, about text: String, context: String?) async throws -> Interpretation {
+    func ask(
+        _ question: String, about text: String, context: String?, history: [FollowUpTurn]
+    ) async throws -> Interpretation {
         let data = try await send(
             body: queryBody(
                 system: config.followUpSystemPrompt,
-                user: FollowUpPrompt.userPrompt(question: question, about: text, context: context)
+                user: FollowUpPrompt.userPrompt(question: question, about: text, context: context),
+                history: history
             ),
             timeout: nil
         )
@@ -51,13 +54,17 @@ final class GeminiProvider: StreamingInterpretationProvider, StreamingFollowUpAs
     }
 
     func askStreaming(
-        _ question: String, about text: String, context: String?,
+        _ question: String,
+        about text: String,
+        context: String?,
+        history: [FollowUpTurn],
         onDelta: @escaping @MainActor (String) -> Void
     ) async throws -> Interpretation {
         let request = try makeRequest(
             body: queryBody(
                 system: config.followUpSystemPrompt,
-                user: FollowUpPrompt.userPrompt(question: question, about: text, context: context)
+                user: FollowUpPrompt.userPrompt(question: question, about: text, context: context),
+                history: history
             ),
             timeout: nil, stream: true
         )
@@ -97,11 +104,17 @@ final class GeminiProvider: StreamingInterpretationProvider, StreamingFollowUpAs
         )
     }
 
-    /// 对话请求体：systemInstruction 顶层；释义与追问只差两段文本
-    private func queryBody(system: String, user: String) -> [String: Any] {
-        [
+    /// 对话请求体：systemInstruction 顶层；追问的多轮历史按 user/model 交替回传
+    private func queryBody(system: String, user: String, history: [FollowUpTurn] = []) -> [String: Any] {
+        var contents: [[String: Any]] = []
+        for turn in history {
+            contents.append(["role": "user", "parts": [["text": turn.question]]])
+            contents.append(["role": "model", "parts": [["text": turn.answer]]])
+        }
+        contents.append(["role": "user", "parts": [["text": user]]])
+        return [
             "systemInstruction": ["parts": [["text": system]]],
-            "contents": [["role": "user", "parts": [["text": user]]]],
+            "contents": contents,
             "generationConfig": ["temperature": 0.2, "maxOutputTokens": 512]
         ]
     }

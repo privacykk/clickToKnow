@@ -5,6 +5,58 @@ import XCTest
 
 /// 测试公共工具。
 enum TestHelpers {
+    // MARK: - 工厂（收编各测试文件里近乎相同的私有副本）
+
+    /// 构造测试用 profile（默认 DeepSeek 配置）
+    static func makeProfile(
+        id: UUID = UUID(),
+        apiProtocol: APIProtocol = .openAICompatible,
+        baseURL: String = "https://api.deepseek.com",
+        model: String = "deepseek-chat"
+    ) -> APIProfile {
+        APIProfile(id: id, apiProtocol: apiProtocol, baseURL: baseURL, model: model)
+    }
+
+    /// 基于隔离 defaults 与内存密钥存储构造 AppConfig
+    static func makeConfig(defaults: UserDefaults, secrets: any SecretStoring) -> AppConfig {
+        AppConfig(defaults: defaults, secrets: secrets)
+    }
+
+    /// 同步准备的历史库（异步准备会让断言依赖调度时机）
+    @MainActor
+    static func makeStore(
+        in directory: URL, retention: Int = HistoryRetention.defaultLimit
+    ) -> HistoryStore {
+        let store = HistoryStore(directory: directory, retention: { retention }, autostart: false)
+        store.prepareSynchronously()
+        return store
+    }
+
+    // MARK: - 隔离的 UserDefaults suite
+
+    /// 独立 UserDefaults suite（不污染真实配置）；tearDown 调用 cleanUp() 清掉 suite 与 plist
+    struct IsolatedDefaults {
+        let suiteName: String
+        let defaults: UserDefaults
+
+        /// 清空该 suite 的持久化域（含 plist 文件）与内存缓存
+        func cleanUp() {
+            defaults.removePersistentDomain(forName: suiteName)
+            defaults.synchronize()
+        }
+    }
+
+    static func makeIsolatedSuite(prefix: String) -> IsolatedDefaults {
+        let suiteName = "\(prefix)-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            // 拿不到隔离 suite 宁可立刻失败，也不回落到真实配置
+            fatalError("无法创建测试用 UserDefaults suite：\(suiteName)")
+        }
+        return IsolatedDefaults(suiteName: suiteName, defaults: defaults)
+    }
+
+    // MARK: - 请求体
+
     /// 兼容两种请求体载体读取 POST body（URLProtocol mock 断言请求内容用）
     static func bodyData(of request: URLRequest) -> Data? {
         if let body = request.httpBody { return body }
@@ -22,6 +74,8 @@ enum TestHelpers {
         }
         return data
     }
+
+    // MARK: - 密钥存储替身
 
     /// 可断言的内存密钥存储，替代真实钥匙串。
     ///

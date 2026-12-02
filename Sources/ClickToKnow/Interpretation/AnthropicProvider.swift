@@ -44,11 +44,14 @@ final class AnthropicProvider: StreamingInterpretationProvider, StreamingFollowU
         return try await stream(request, term: text, onDelta: onDelta)
     }
 
-    func ask(_ question: String, about text: String, context: String?) async throws -> Interpretation {
+    func ask(
+        _ question: String, about text: String, context: String?, history: [FollowUpTurn]
+    ) async throws -> Interpretation {
         let data = try await send(
             body: queryBody(
                 system: config.followUpSystemPrompt,
                 user: FollowUpPrompt.userPrompt(question: question, about: text, context: context),
+                history: history,
                 stream: false
             ),
             timeout: nil
@@ -57,13 +60,17 @@ final class AnthropicProvider: StreamingInterpretationProvider, StreamingFollowU
     }
 
     func askStreaming(
-        _ question: String, about text: String, context: String?,
+        _ question: String,
+        about text: String,
+        context: String?,
+        history: [FollowUpTurn],
         onDelta: @escaping @MainActor (String) -> Void
     ) async throws -> Interpretation {
         let request = try makeRequest(
             body: queryBody(
                 system: config.followUpSystemPrompt,
                 user: FollowUpPrompt.userPrompt(question: question, about: text, context: context),
+                history: history,
                 stream: true
             ),
             timeout: nil
@@ -103,11 +110,19 @@ final class AnthropicProvider: StreamingInterpretationProvider, StreamingFollowU
         }, onDelta: onDelta)
     }
 
-    /// 对话请求体：max_tokens 必填、system 顶层；释义与追问只差 system/user 两段文本
-    private func queryBody(system: String, user: String, stream: Bool) -> [String: Any] {
+    /// 对话请求体：max_tokens 必填、system 顶层；追问的多轮历史按 user/assistant 原样回传
+    private func queryBody(
+        system: String, user: String, history: [FollowUpTurn] = [], stream: Bool
+    ) -> [String: Any] {
         var body = pingBody(maxTokens: 512)
         body["system"] = system
-        body["messages"] = [["role": "user", "content": user]]
+        var messages: [[String: String]] = []
+        for turn in history {
+            messages.append(["role": "user", "content": turn.question])
+            messages.append(["role": "assistant", "content": turn.answer])
+        }
+        messages.append(["role": "user", "content": user])
+        body["messages"] = messages
         body["temperature"] = 0.2
         if stream { body["stream"] = true }
         return body

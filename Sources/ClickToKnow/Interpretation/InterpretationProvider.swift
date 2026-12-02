@@ -25,12 +25,28 @@ protocol StreamingInterpretationProvider: InterpretationProvider {
     ) async throws -> Interpretation
 }
 
+/// 一次已完成的追问往来：多轮对话时按原顺序回传给模型，后续提问才有「接着上文」的语境。
+/// 只保留成功轮次（失败的回答不进历史），由 `FollowUpPrompt.historyForRequest(_:)` 截取最近若干轮。
+struct FollowUpTurn: Equatable {
+    let question: String
+    let answer: String
+}
+
 /// 可选的追问能力：针对已释义的选中文本回答用户的任意问题（释义弹窗「提问」入口）。
 /// 单独成协议而不是塞进 InterpretationProvider：系统词典兜底回答不了问题，
 /// ProviderFactory 据此判定能否追问（走词典时入口直接隐藏）。
 /// 约定：返回的 `Interpretation.term` 承载问题本身（历史列表以问题作标题），content 为回答。
 protocol FollowUpAsking: InterpretationProvider {
-    func ask(_ question: String, about text: String, context: String?) async throws -> Interpretation
+    func ask(
+        _ question: String, about text: String, context: String?, history: [FollowUpTurn]
+    ) async throws -> Interpretation
+}
+
+extension FollowUpAsking {
+    /// 单轮提问的便捷入口：历史为空，行为与多轮版本的首轮完全一致
+    func ask(_ question: String, about text: String, context: String?) async throws -> Interpretation {
+        try await ask(question, about: text, context: context, history: [])
+    }
 }
 
 /// 追问的流式能力，语义与 StreamingInterpretationProvider 一致（onDelta 回调累积正文）
@@ -39,8 +55,23 @@ protocol StreamingFollowUpAsking: FollowUpAsking {
         _ question: String,
         about text: String,
         context: String?,
+        history: [FollowUpTurn],
         onDelta: @escaping @MainActor (String) -> Void
     ) async throws -> Interpretation
+}
+
+extension StreamingFollowUpAsking {
+    /// 单轮流式提问的便捷入口（历史为空）
+    func askStreaming(
+        _ question: String,
+        about text: String,
+        context: String?,
+        onDelta: @escaping @MainActor (String) -> Void
+    ) async throws -> Interpretation {
+        try await askStreaming(
+            question, about: text, context: context, history: [], onDelta: onDelta
+        )
+    }
 }
 
 enum InterpretationError: Error {

@@ -40,10 +40,13 @@ final class OpenAICompatProvider: StreamingInterpretationProvider, StreamingFoll
         return Self.makeResult(term: text, raw: try await streamContent(request, onDelta: onDelta))
     }
 
-    func ask(_ question: String, about text: String, context: String?) async throws -> Interpretation {
+    func ask(
+        _ question: String, about text: String, context: String?, history: [FollowUpTurn]
+    ) async throws -> Interpretation {
         let request = try makeChatRequest(
             system: config.followUpSystemPrompt,
             user: FollowUpPrompt.userPrompt(question: question, about: text, context: context),
+            history: history,
             stream: false
         )
         return Self.makeResult(term: question, raw: try await fetchContent(request))
@@ -53,11 +56,13 @@ final class OpenAICompatProvider: StreamingInterpretationProvider, StreamingFoll
         _ question: String,
         about text: String,
         context: String?,
+        history: [FollowUpTurn],
         onDelta: @escaping @MainActor (String) -> Void
     ) async throws -> Interpretation {
         let request = try makeChatRequest(
             system: config.followUpSystemPrompt,
             user: FollowUpPrompt.userPrompt(question: question, about: text, context: context),
+            history: history,
             stream: true
         )
         return Self.makeResult(term: question, raw: try await streamContent(request, onDelta: onDelta))
@@ -141,9 +146,11 @@ final class OpenAICompatProvider: StreamingInterpretationProvider, StreamingFoll
         return accumulated
     }
 
-    /// 构造 chat/completions 请求：Bearer 鉴权，system + user 两条消息，stream 按路径开关。
-    /// 释义与追问只差 system/user 两段文本，鉴权与消息结构完全一致。
-    private func makeChatRequest(system: String, user: String, stream: Bool) throws -> URLRequest {
+    /// 构造 chat/completions 请求：Bearer 鉴权，system + 历史往来 + 当前 user 消息。
+    /// 释义与追问只差消息内容，鉴权与消息结构完全一致；追问的多轮历史按「user/assistant」原样回传。
+    private func makeChatRequest(
+        system: String, user: String, history: [FollowUpTurn] = [], stream: Bool
+    ) throws -> URLRequest {
         guard let url = chatCompletionsURL else {
             throw InterpretationError.badConfiguration
         }
@@ -152,14 +159,18 @@ final class OpenAICompatProvider: StreamingInterpretationProvider, StreamingFoll
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
 
+        var messages: [[String: String]] = [["role": "system", "content": system]]
+        for turn in history {
+            messages.append(["role": "user", "content": turn.question])
+            messages.append(["role": "assistant", "content": turn.answer])
+        }
+        messages.append(["role": "user", "content": user])
+
         let body: [String: Any] = [
             "model": config.model,
             "temperature": 0.2,
             "stream": stream,
-            "messages": [
-                ["role": "system", "content": system],
-                ["role": "user", "content": user]
-            ]
+            "messages": messages
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         return request

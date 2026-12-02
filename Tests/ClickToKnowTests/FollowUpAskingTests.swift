@@ -198,6 +198,86 @@ final class FollowUpAskingTests: XCTestCase {
         XCTAssertFalse(user.contains("上下文"))
         XCTAssertFalse(user.contains(context), "未提供上下文时原文不得泄漏进请求")
     }
+
+    // MARK: - 多轮对话历史
+
+    private var history: [FollowUpTurn] {
+        [
+            FollowUpTurn(question: "第一问", answer: "第一答"),
+            FollowUpTurn(question: "第二问", answer: "第二答"),
+        ]
+    }
+
+    /// 只回传最近 `maxHistoryTurns` 轮：再多只是线性抬 token 与延迟
+    func test_historyForRequestKeepsOnlyRecentTurns() {
+        let turns = (1...12).map { FollowUpTurn(question: "问\($0)", answer: "答\($0)") }
+        let kept = FollowUpPrompt.historyForRequest(turns)
+        XCTAssertEqual(kept.count, FollowUpPrompt.maxHistoryTurns)
+        XCTAssertEqual(kept.first?.question, "问5")
+        XCTAssertEqual(kept.last?.question, "问12")
+    }
+
+    /// OpenAI 兼容：历史按 user/assistant 交替插在 system 与当前问题之间，顺序原样
+    func test_openAICompatibleAskReplaysHistoryTurns() async throws {
+        var captured: URLRequest?
+        stub(#"{"choices":[{"message":{"content":"ok"}}]}"#) { captured = $0 }
+        _ = try await OpenAICompatProvider(config: endpoint, session: session())
+            .ask(question, about: text, context: context, history: history)
+
+        let messages = try XCTUnwrap(try Self.body(of: XCTUnwrap(captured))["messages"] as? [[String: String]])
+        XCTAssertEqual(
+            messages.map { $0["role"] ?? "" },
+            ["system", "user", "assistant", "user", "assistant", "user"]
+        )
+        XCTAssertEqual(messages[1]["content"], "第一问")
+        XCTAssertEqual(messages[2]["content"], "第一答")
+        XCTAssertEqual(messages[3]["content"], "第二问")
+        XCTAssertEqual(messages[4]["content"], "第二答")
+        XCTAssertEqual(messages[5]["content"],
+                       FollowUpPrompt.userPrompt(question: question, about: text, context: context))
+    }
+
+    /// Anthropic：历史同样交替回传，system 仍在顶层
+    func test_anthropicAskReplaysHistoryTurns() async throws {
+        var captured: URLRequest?
+        stub(#"{"content":[{"type":"text","text":"ok"}]}"#) { captured = $0 }
+        _ = try await AnthropicProvider(config: endpoint, session: session())
+            .ask(question, about: text, context: nil, history: history)
+
+        let json = try Self.body(of: XCTUnwrap(captured))
+        let messages = try XCTUnwrap(json["messages"] as? [[String: String]])
+        XCTAssertEqual(messages.map { $0["role"] ?? "" }, ["user", "assistant", "user", "assistant", "user"])
+        XCTAssertEqual(messages[1]["content"], "第一答")
+        XCTAssertEqual(json["system"] as? String, endpoint.followUpSystemPrompt)
+    }
+
+    /// Gemini：assistant 角色叫 model，历史与当前问题合并在 contents 里
+    func test_geminiAskReplaysHistoryAsUserModelTurns() async throws {
+        var captured: URLRequest?
+        stub(#"{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}"#) { captured = $0 }
+        _ = try await GeminiProvider(config: endpoint, session: session())
+            .ask(question, about: text, context: nil, history: history)
+
+        let json = try Self.body(of: XCTUnwrap(captured))
+        let contents = try XCTUnwrap(json["contents"] as? [[String: Any]])
+        XCTAssertEqual(contents.map { $0["role"] as? String ?? "" }, ["user", "model", "user", "model", "user"])
+        let second = try XCTUnwrap(contents[1]["parts"] as? [[String: String]])
+        XCTAssertEqual(second.first?["text"], "第一答")
+    }
+
+    /// Responses：有历史时 input 从字符串升为消息数组（空历史仍保持字符串，见上方用例）
+    func test_openAIResponsesAskReplaysHistoryAsInputItems() async throws {
+        var captured: URLRequest?
+        stub(#"{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}"#) { captured = $0 }
+        _ = try await OpenAIResponsesProvider(config: endpoint, session: session())
+            .ask(question, about: text, context: nil, history: history)
+
+        let json = try Self.body(of: XCTUnwrap(captured))
+        let input = try XCTUnwrap(json["input"] as? [[String: String]])
+        XCTAssertEqual(input.map { $0["role"] ?? "" }, ["user", "assistant", "user", "assistant", "user"])
+        XCTAssertEqual(input[2]["content"], "第二问")
+        XCTAssertEqual(json["instructions"] as? String, endpoint.followUpSystemPrompt)
+    }
 }
 
 /// 按快照装配追问 Provider：只有真正走 LLM 时才有追问能力。
