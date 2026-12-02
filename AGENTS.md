@@ -14,7 +14,7 @@ ClickToKnow 是 macOS 菜单栏划词释义应用：全局快捷键取词（AX �
 
 ```bash
 swift build          # 构建（必须完整 Xcode 工具链，见下）
-swift test           # 全量单测（当前 337 项，含 1 项默认跳过的性能基准）
+swift test           # 全量单测（当前 383 项，含 1 项默认跳过的性能基准）
 ./Scripts/package.sh # 本机打包统一入口，产出 dist/ClickToKnow.app + dmg/zip
 ```
 
@@ -51,6 +51,7 @@ docs/                     本地优化清单与方案（已 gitignore，不入�
 - 追问面板是释义弹窗的**伴随窗口**：打开期间通过 `ResultPopover.holdOpen` → `AutoCloseScheduler.setHeld` 按住倒计时；两者的「点击外部关闭」互相豁免对方 `windowNumber`；`Esc` 由追问面板优先消费（`escapeHandledByCompanion`），只关追问面板。
 - 「追问面板常驻」开关（`AppConfig.pinsFollowUpPanel`，默认开启）打开时，点外部**两个窗口都不关**：只让追问面板忽略外部点击没有用——点外部会先关释义弹窗，`invalidateCurrentQuery` 随即把追问面板连带关掉。两个判定入口（`FollowUpPanel.pinsOnOutsideClick` / `ResultPopover.companionHoldsOpen`）都用闭包实时读配置，属于纯 UI 开关：不广播、不进缓存键。
 - 追问面板的拖动入口固定为「标题区 `HeaderView` + 卡片空白」：`borderless + nonactivating` 面板没有标题栏，`HeaderView` 覆写 `hitTest` 才不会被 `NSTextField` 吞掉按下事件；输入区必须反向禁止背景拖动（点击聚焦输入框）。拖动后靠 `pinnedTopLeft` 钉住顶边，流式内容变高只向下长。
+- 对话区自动跟随以 `ChatTranscriptView.sticksToBottom` 为准（监听 clipView `boundsDidChangeNotification`，距底 ≤ 24pt 即贴底）：流式增量调用不带参数的 `scrollToBottom()`，用户翻看上一轮时不被拽回；只有新提问 / 新回答块才 `scrollToBottom(force: true)`。`render` 与 `scrollToBottom` 必须成对调用——内容变高本身不触发滚动通知，`sticksToBottom` 只在滚动时重判。
 
 ### 提示词与指纹
 - 系统提示词合成单点收敛在 `ExplanationStyle.systemPrompt(outputLanguage:customPrompt:)`，四种协议统一经 `LLMEndpointConfig.systemPrompt` 取用。自定义提示词是**附加要求**，不替换模板。
@@ -102,6 +103,7 @@ docs/                     本地优化清单与方案（已 gitignore，不入�
 6. **SwiftPM 产物目录漂移**：`.build/release` 是指向最近一次构建架构目录的符号链接，逐架构构建再 lipo 时不得写死该路径；用 `swift build -c release --arch <arch> --show-bin-path` 取真实产物目录，切片复制到独立目录再合并。
 7. **`List(.sidebar)` 的 `Section` 折叠态不可控**：原生组标题被渲染成灰底整高行、折叠后整组隐藏且无法指定默认展开（历史窗口实机事故）。要「可折叠分组」用平铺行 + 自管 `collapsedDays: Set<Date>`：不透明色带底遮掉原生行高亮、`onTapGesture` 切换折叠、`onHover` 里 `NSCursor.pointingHand.set()` 给小手（`disabled(true)` 会连手势一起禁掉，不可用；`selectionDisabled` 需 macOS 14）。**选中也不要走 `List(selection:)`**：无 tag 的标题行会以隐式索引参与原生选中映射，与有 tag 的条目行混排时点击位置与实际选中 id 错位（左侧高亮与右侧详情脱节，二次实机事故）；改行内 `onTapGesture` 手动写 selection + 自绘选中底，方向键导航用 `onMoveCommand` + `HistoryListing.expandedEntries(collapsedDays:)`。
 8. **纯 AppKit 壳窗口不桥接 SwiftUI `.toolbar`**：`NSWindow` + `NSHostingController` 不像 WindowGroup 会自动建工具栏，窗口没有 `NSToolbar` 时 `.toolbar` 内容（含 NavigationSplitView 原生侧栏开关）整体不渲染——侧栏折叠后无任何开关可再展开（历史窗口实机事故）。壳里必须显式 `window.toolbar = NSToolbar(...)`；侧栏显隐自管 `columnVisibility` 绑定 + 工具栏显式开关按钮，macOS 14+ 用 `.toolbar(removing: .sidebarToggle)` 去原生开关防双份。
+9. **固定签名保得住辅助功能授权，保不住钥匙串密钥**：钥匙串条目 ACL 有两层——「受信任应用」（固定证书后稳定）与「分区列表」（自签名证书没有 Team ID，securityd 按二进制 cdhash 划分分区，重新打包即变）。覆盖安装后密钥必须再「始终允许」一次，这不是 bug：`SecItemUpdate + kSecAttrAccess` 返回 0 但不改分区，非创建者删除条目报 `-25244 errSecInvalidOwnerEdit`，`kSecUseDataProtectionKeychain` 对无 Apple entitlement 的进程报 `-34018`。不要再尝试程序化免除（探针见 `.debug/aclprobe*.swift`）；可做的是把授权入口做顺（菜单栏密钥条目 + 状态页按钮），根治只能换 Developer ID 证书。
 
 ## 文档维护
 
