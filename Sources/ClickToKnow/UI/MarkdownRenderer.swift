@@ -69,7 +69,10 @@ enum MarkdownRenderer {
 
         let table = NSTextTable()
         table.numberOfColumns = columnCount
-        table.layoutAlgorithm = .automatic
+        // 成员名用旧写法：macOS 27 SDK 把 `NSTextTableAutomaticLayoutAlgorithm`
+        // 的 Swift 名从 `.automaticLayoutAlgorithm` 改成了 `.automatic`（旧名保留为别名），
+        // 而 CI 的 macOS 15 SDK 只认旧名。改回 `.automatic` 会让 CI 编译失败。
+        table.layoutAlgorithm = .automaticLayoutAlgorithm
         table.collapsesBorders = true
         table.hidesEmptyCells = false
 
@@ -85,9 +88,11 @@ enum MarkdownRenderer {
                     startingColumn: column, columnSpan: 1
                 )
                 block.setBorderColor(.separatorColor)
-                // 显式 absolute：默认宽度类型依赖上下文，边框 / 内边距必须按点数固定
-                block.setWidth(0.5, type: .absolute, for: .border)
-                block.setWidth(4, type: .absolute, for: .padding)
+                // 显式 absolute：默认宽度类型依赖上下文，边框 / 内边距必须按点数固定。
+                // 同 `layoutAlgorithm`：macOS 27 SDK 把 `.absoluteValueType` 改名成 `.absolute`，
+                // 旧名在两边都能编译，写 `.absolute` 则 CI（macOS 15 SDK）不认识。
+                block.setWidth(0.5, type: .absoluteValueType, for: .border)
+                block.setWidth(4, type: .absoluteValueType, for: .padding)
 
                 let paragraph = NSMutableParagraphStyle()
                 paragraph.textBlocks = [block]
