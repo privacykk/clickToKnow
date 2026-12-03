@@ -167,15 +167,20 @@ final class HistoryStore {
 
     // MARK: - 写入
 
-    /// 追加一条记录（插到最前）并裁剪到保留上限，随后后台提交
+    /// 追加一条记录（插到最前）并裁剪到保留上限，随后后台提交。
+    /// `threadID` 用于把追问记录挂到对应词条下（历史列表按它归组）；释义记录传 nil
     @discardableResult
-    func add(_ interpretation: Interpretation, model: String?, fingerprint: String? = nil) -> HistoryEntry.ID {
+    func add(
+        _ interpretation: Interpretation, model: String?, fingerprint: String? = nil,
+        threadID: HistoryEntry.ID? = nil
+    ) -> HistoryEntry.ID {
         let entry = HistoryEntry(
             term: interpretation.term,
             content: interpretation.content,
             source: interpretation.source.rawValue,
             model: model,
-            fingerprint: fingerprint
+            fingerprint: fingerprint,
+            threadID: threadID
         )
         entries.insert(entry, at: 0)
         let evicted = trimInMemory()
@@ -200,14 +205,25 @@ final class HistoryStore {
         return favorite
     }
 
-    /// 删除单条记录（id 不存在时忽略）并后台提交
+    /// 删除单条记录（id 不存在时忽略）并后台提交。
+    /// 删除的对象是词条（线程根）时，连同挂在该词条下的追问一起删除——
+    /// 列表里追问已归入词条之下，只删词条会留下散落的孤儿追问。
     func remove(id: HistoryEntry.ID) {
-        guard let removed = entries.first(where: { $0.id == id }) else { return }
-        entries.removeAll { $0.id == id }
+        var targets: Set<HistoryEntry.ID> = [id]
+        for entry in entries where entry.threadID == id {
+            targets.insert(entry.id)
+        }
+        // 转成不可变值再交给后台闭包：捕获 var 在 Swift 6 并发检查下是错误
+        let ids = targets
+        let removed = entries.filter { ids.contains($0.id) }
+        guard !removed.isEmpty else { return }
+        entries.removeAll { ids.contains($0.id) }
         storeDidChange()
-        notifyRemoval([removed])
+        notifyRemoval(removed)
         persist("删除历史记录") { database in
-            _ = try database.delete(id)
+            for target in ids {
+                _ = try database.delete(target)
+            }
         }
     }
 

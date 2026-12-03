@@ -8,10 +8,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var popover: ResultPopover?
     /// 对选中内容提问的伴随面板（释义弹窗「提问」按钮打开；懒创建复用）
     private var followUpPanel: FollowUpPanel?
-    /// 当前释义可供追问的素材：选中文本、上下文与查询时的配置快照。
+    /// 当前释义可供追问的素材：选中文本、上下文、查询时的配置快照，以及这条释义落历史后的记录 id。
     /// 只在本次查询真正走 LLM 时非 nil（系统词典回答不了问题）；释义弹窗关闭不清空——
     /// 追问面板是一场独立对话，素材保留到面板关闭或新查询 / 配置变更。
-    private var pendingFollowUp: (text: String, context: String?, snapshot: QuerySnapshot)?
+    /// threadID 让每轮追问都挂到同一个词条下，历史列表据此归组而不是散落成多条。
+    private var pendingFollowUp: (text: String, context: String?, snapshot: QuerySnapshot, threadID: HistoryEntry.ID?)?
     /// 应用状态聚合模型（状态页数据源）
     private let statusModel = AppStatusModel()
     /// 快捷键绑定变更监听（AppConfig 广播后刷新状态页）
@@ -232,8 +233,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 中途改配置/切模型不会让「按旧端点请求的结果写进新配置的缓存键」
         let snapshot = ProviderFactory.snapshot()
         let requestContext = snapshot.contextForRequest(context)
-        // 只有真正走 LLM 的释义才支持追问（系统词典回答不了问题）；上下文沿用隐私开关裁剪后的结果
-        pendingFollowUp = snapshot.usesLLM ? (text, requestContext, snapshot) : nil
+        // 只有真正走 LLM 的释义才支持追问（系统词典回答不了问题）；上下文沿用隐私开关裁剪后的结果。
+        // threadID 先留空，释义落历史拿到记录 id 后再回填
+        pendingFollowUp = snapshot.usesLLM ? (text, requestContext, snapshot, nil) : nil
 
         // 缓存键含来源、上下文与配置指纹：换供应商/模型、同词不同上下文、词典与 LLM 之间都不串
         let cacheKey = InterpretationCache.key(
@@ -320,12 +322,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 把成功释义落历史（关闭保存历史时跳过），返回记录 id 供弹窗收藏按钮定位
+    /// 把成功释义落历史（关闭保存历史时跳过），返回记录 id 供弹窗收藏按钮定位。
+    /// 同时把它记作追问的挂靠词条：之后对这条释义的每轮追问都归到同一个词条下
     private func recordHistory(
         _ result: Interpretation, snapshot: QuerySnapshot, fingerprint: String
     ) -> HistoryEntry.ID? {
         guard AppConfig.shared.recordsQueryHistory else { return nil }
-        return HistoryStore.shared.add(result, model: snapshot.historyModel, fingerprint: fingerprint)
+        let id = HistoryStore.shared.add(result, model: snapshot.historyModel, fingerprint: fingerprint)
+        pendingFollowUp?.threadID = id
+        return id
     }
 
     /// 展示来自本地历史的释义：标注来源与时间，不再追加重复记录。
@@ -333,6 +338,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func showReused(
         _ entry: HistoryEntry, interpretation: Interpretation, at location: NSPoint, retry: @escaping () -> Void
     ) {
+        // 复用的历史条目就是这次追问的挂靠词条：追问继续归到同一条记录下
+        pendingFollowUp?.threadID = entry.id
         let stamp = entry.date.formatted(date: .abbreviated, time: .shortened)
         let body = "_来自本地历史（\(stamp)）_\n\n" + interpretation.content
         popover?.show(
@@ -392,15 +399,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
-    /// 追问落历史：词条 = 问题，正文前置选中文本摘要；指纹留空只供浏览、不参与自动复用——
-    /// 现有指纹维度没有「问题」这一维，硬塞进去要升版本让全部旧历史失效，不值得
+    /// 追问落历史：词条 = 问题，正文前置选中文本摘要并挂到当前释义的词条下（多轮归组）。
+    /// 指纹留空只供浏览、不参与自动复用——现有指纹维度没有「问题」这一维，
+    /// 硬塞进去要升版本让全部旧历史失效，不值得
     private func recordFollowUp(_ question: String, _ result: Interpretation) {
         guard AppConfig.shared.recordsQueryHistory, let pending = pendingFollowUp else { return }
-        let excerpt = FollowUpPrompt.historyExcerpt(of: pending.text)
         let entry = Interpretation(
-            term: question, content: "_针对：\(excerpt)_\n\n" + result.content, source: .llm
+            term: question,
+            content: FollowUpPrompt.historyContent(answer: result.content, about: pending.text),
+            source: .llm
         )
-        HistoryStore.shared.add(entry, model: pending.snapshot.historyModel, fingerprint: nil)
+        HistoryStore.shared.add(
+            entry, model: pending.snapshot.historyModel, fingerprint: nil, threadID: pending.threadID
+        )
     }
 
     /// 展示失败提示：附设置入口指引，便于自查配置

@@ -42,16 +42,26 @@ struct HistoryFilter: Equatable {
     func apply(to entries: [HistoryEntry]) -> [HistoryEntry] {
         let keywords = keywords
         guard source != .all || !keywords.isEmpty else { return entries }
-        return entries.filter { entry in
-            guard source.includes(entry) else { return false }
-            guard !keywords.isEmpty else { return true }
-            let term = entry.term.lowercased()
-            // 词条已命中全部关键词时直接通过：释义正文动辄整段 Markdown，
-            // 小写化开销远大于词条，能免则免（语义与逐项 OR 完全一致）
-            if keywords.allSatisfy({ term.contains($0) }) { return true }
-            let content = entry.content.lowercased()
-            return keywords.allSatisfy { term.contains($0) || content.contains($0) }
-        }
+        return entries.filter { matches($0, keywords: keywords) }
+    }
+
+    /// 单条记录是否命中当前条件（与 `apply` 同语义）。
+    /// 历史列表按「词条 + 追问」整组判定可见性时用：任一记录命中即整组可见
+    func includes(_ entry: HistoryEntry) -> Bool {
+        let keywords = keywords
+        guard source != .all || !keywords.isEmpty else { return true }
+        return matches(entry, keywords: keywords)
+    }
+
+    private func matches(_ entry: HistoryEntry, keywords: [String]) -> Bool {
+        guard source.includes(entry) else { return false }
+        guard !keywords.isEmpty else { return true }
+        let term = entry.term.lowercased()
+        // 词条已命中全部关键词时直接通过：释义正文动辄整段 Markdown，
+        // 小写化开销远大于词条，能免则免（语义与逐项 OR 完全一致）
+        if keywords.allSatisfy({ term.contains($0) }) { return true }
+        let content = entry.content.lowercased()
+        return keywords.allSatisfy { term.contains($0) || content.contains($0) }
     }
 
     /// 拆好的关键词：空白分隔、小写化、去重（避免「a a」这类重复条件）

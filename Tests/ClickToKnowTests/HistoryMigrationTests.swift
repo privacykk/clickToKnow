@@ -272,4 +272,47 @@ final class HistoryMigrationTests: XCTestCase {
         sqlite3_finalize(statement)
         sqlite3_close(check)
     }
+
+    /// v1 库（没有 thread_id 列）打开时原地升级：旧记录原样可读，升级后追问归属能落盘
+    func test_schemaV1UpgradesInPlace() throws {
+        let databaseURL = directory.appendingPathComponent(HistoryFiles.databaseName)
+        var handle: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(databaseURL.path, &handle), SQLITE_OK)
+        let legacySQL = """
+        CREATE TABLE history (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT NOT NULL UNIQUE,
+            term TEXT NOT NULL,
+            content TEXT NOT NULL,
+            source TEXT NOT NULL,
+            model TEXT,
+            created_at REAL NOT NULL,
+            favorite INTEGER NOT NULL DEFAULT 0,
+            fingerprint TEXT
+        );
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO meta (key, value) VALUES ('legacyJSONImported', '1');
+        INSERT INTO history (id, term, content, source, model, created_at, favorite, fingerprint)
+        VALUES ('6B29FC40-CA47-1067-B31D-00DD010662DA', 'helm', '包管理器', 'llm', 'm', 300, 0, NULL);
+        PRAGMA user_version = 1;
+        """
+        XCTAssertEqual(sqlite3_exec(handle, legacySQL, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(handle)
+
+        let store = TestHelpers.makeStore(in: directory)
+
+        XCTAssertEqual(store.state, .ready, "v1 库应自动升级，不能判成不可用")
+        XCTAssertEqual(store.entries.map(\.term), ["helm"])
+        XCTAssertNil(store.entries.first?.threadID, "旧记录没有归属，靠正文标记兜底")
+
+        // 升级后写入的追问归属必须落盘（列已存在）
+        let rootID = try XCTUnwrap(store.entries.first?.id)
+        store.add(
+            Interpretation(term: "有什么优势", content: "_针对：helm_\n\n回答", source: .llm),
+            model: nil, fingerprint: nil, threadID: rootID
+        )
+        store.flush()
+        let reloaded = TestHelpers.makeStore(in: directory)
+        XCTAssertEqual(reloaded.entries.first?.threadID, rootID)
+    }
 }

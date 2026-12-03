@@ -27,7 +27,8 @@ enum HistoryDatabaseError: LocalizedError, Equatable {
 /// 线程安全：所有语句在内部串行队列上执行，调用方可同步调用（写入本身很快，慢的 VACUUM 由上层放后台）。
 final class HistoryDatabase: @unchecked Sendable {
     /// 当前表结构版本（`PRAGMA user_version`）。结构变化时递增，并在 migrate 里补升级路径
-    static let schemaVersion: Int32 = 1
+    /// v2：新增 `thread_id`（追问记录挂靠的词条 id）
+    static let schemaVersion: Int32 = 2
 
     /// 旧 JSON 已导入并提交的标记（与导入同事务写入，避免重复导入）
     static let legacyImportMarker = "legacyJSONImported"
@@ -83,34 +84,42 @@ final class HistoryDatabase: @unchecked Sendable {
             }
             guard version < Self.schemaVersion else { return }
             try transaction(handle) {
-                try exec(handle, """
-                CREATE TABLE IF NOT EXISTS history (
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                    id TEXT NOT NULL UNIQUE,
-                    term TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    source TEXT NOT NULL,
-                    model TEXT,
-                    created_at REAL NOT NULL,
-                    favorite INTEGER NOT NULL DEFAULT 0,
-                    fingerprint TEXT
-                )
-                """)
-                // 列表排序（时间 + 序号）与「按指纹取最新一条」各一个索引
-                try exec(handle, """
-                CREATE INDEX IF NOT EXISTS idx_history_order
-                ON history (created_at DESC, seq DESC)
-                """)
-                try exec(handle, """
-                CREATE INDEX IF NOT EXISTS idx_history_fingerprint
-                ON history (fingerprint, created_at DESC, seq DESC)
-                """)
-                // 自动裁剪「最旧的非收藏」需要按收藏过滤的排序索引
-                try exec(handle, """
-                CREATE INDEX IF NOT EXISTS idx_history_favorite_order
-                ON history (favorite, created_at ASC, seq ASC)
-                """)
-                try exec(handle, "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                if version == 0 {
+                    // 新库：一次建到位（含 v2 的 thread_id）
+                    try exec(handle, """
+                    CREATE TABLE IF NOT EXISTS history (
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                        id TEXT NOT NULL UNIQUE,
+                        term TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        source TEXT NOT NULL,
+                        model TEXT,
+                        created_at REAL NOT NULL,
+                        favorite INTEGER NOT NULL DEFAULT 0,
+                        fingerprint TEXT,
+                        thread_id TEXT
+                    )
+                    """)
+                    // 列表排序（时间 + 序号）与「按指纹取最新一条」各一个索引
+                    try exec(handle, """
+                    CREATE INDEX IF NOT EXISTS idx_history_order
+                    ON history (created_at DESC, seq DESC)
+                    """)
+                    try exec(handle, """
+                    CREATE INDEX IF NOT EXISTS idx_history_fingerprint
+                    ON history (fingerprint, created_at DESC, seq DESC)
+                    """)
+                    // 自动裁剪「最旧的非收藏」需要按收藏过滤的排序索引
+                    try exec(handle, """
+                    CREATE INDEX IF NOT EXISTS idx_history_favorite_order
+                    ON history (favorite, created_at ASC, seq ASC)
+                    """)
+                    try exec(handle, "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                } else {
+                    // v1 → v2：补一列即可。旧追问行为 NULL，历史列表按正文标记兜底归组，
+                    // 不在这里回填——归组需要词条顺序，属于展示层的一次性派生
+                    try exec(handle, "ALTER TABLE history ADD COLUMN thread_id TEXT")
+                }
                 try exec(handle, "PRAGMA user_version = \(Self.schemaVersion)")
             }
         }
@@ -163,8 +172,8 @@ final class HistoryDatabase: @unchecked Sendable {
         try withHandle { handle in
             try transaction(handle) {
                 let statement = try prepare(handle, """
-                INSERT INTO history (id, term, content, source, model, created_at, favorite, fingerprint)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO history (id, term, content, source, model, created_at, favorite, fingerprint, thread_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """)
                 defer { sqlite3_finalize(statement) }
                 try bind(handle, statement, 1, entry.id.uuidString)
@@ -175,6 +184,7 @@ final class HistoryDatabase: @unchecked Sendable {
                 try bind(handle, statement, 6, entry.date.timeIntervalSince1970)
                 try bind(handle, statement, 7, Int32(entry.isFavorite ? 1 : 0))
                 try bindOptional(handle, statement, 8, entry.fingerprint)
+                try bindOptional(handle, statement, 9, entry.threadID?.uuidString)
                 try step(handle, statement)
 
                 return try evictOverflow(handle, limit: limit)
@@ -262,8 +272,9 @@ final class HistoryDatabase: @unchecked Sendable {
         try withHandle { handle in
             try transaction(handle) {
                 let statement = try prepare(handle, """
-                INSERT OR IGNORE INTO history (id, term, content, source, model, created_at, favorite, fingerprint)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT OR IGNORE INTO history
+                    (id, term, content, source, model, created_at, favorite, fingerprint, thread_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """)
                 defer { sqlite3_finalize(statement) }
                 // 旧文件是新 → 旧排列；反向写入让 seq 与时间顺序一致，同时间戳也能稳定复原
@@ -278,6 +289,7 @@ final class HistoryDatabase: @unchecked Sendable {
                     try bind(handle, statement, 6, entry.date.timeIntervalSince1970)
                     try bind(handle, statement, 7, Int32(entry.isFavorite ? 1 : 0))
                     try bindOptional(handle, statement, 8, entry.fingerprint)
+                    try bindOptional(handle, statement, 9, entry.threadID?.uuidString)
                     try step(handle, statement)
                 }
                 try beforeCommit?()
@@ -303,7 +315,7 @@ final class HistoryDatabase: @unchecked Sendable {
     // MARK: - SQL 细节
 
     private static let selectColumns = """
-    SELECT id, term, content, source, model, created_at, favorite, fingerprint FROM history
+    SELECT id, term, content, source, model, created_at, favorite, fingerprint, thread_id FROM history
     """
 
     /// `selectColumns` 的结果列下标：与 SELECT 顺序一一对应，读行时按名取用避免魔法数字
@@ -316,6 +328,7 @@ final class HistoryDatabase: @unchecked Sendable {
         static let createdAt: Int32 = 5
         static let favorite: Int32 = 6
         static let fingerprint: Int32 = 7
+        static let threadID: Int32 = 8
     }
 
     /// 取最旧的若干条（onlyNonFavorites = true 时只考虑非收藏）
@@ -361,6 +374,9 @@ final class HistoryDatabase: @unchecked Sendable {
             ? nil : String(cString: sqlite3_column_text(statement, Column.model))
         let fingerprint = sqlite3_column_type(statement, Column.fingerprint) == SQLITE_NULL
             ? nil : String(cString: sqlite3_column_text(statement, Column.fingerprint))
+        let threadID = sqlite3_column_type(statement, Column.threadID) == SQLITE_NULL
+            ? nil : sqlite3_column_text(statement, Column.threadID)
+                .flatMap { UUID(uuidString: String(cString: $0)) }
         return HistoryEntry(
             term: String(cString: sqlite3_column_text(statement, Column.term)),
             content: String(cString: sqlite3_column_text(statement, Column.content)),
@@ -369,7 +385,8 @@ final class HistoryDatabase: @unchecked Sendable {
             date: Date(timeIntervalSince1970: sqlite3_column_double(statement, Column.createdAt)),
             id: id,
             favorite: sqlite3_column_int(statement, Column.favorite) != 0,
-            fingerprint: fingerprint
+            fingerprint: fingerprint,
+            threadID: threadID
         )
     }
 

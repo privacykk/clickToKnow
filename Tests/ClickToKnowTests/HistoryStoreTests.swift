@@ -171,4 +171,53 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertGreaterThan(stats.databaseBytes, 0)
         XCTAssertTrue(stats.legacyJSONPresent == false)
     }
+
+    // MARK: - 追问归组（线程）
+
+    /// 追问的 threadID 随记录落盘：重开数据库后归属不丢，释义记录自身为 nil
+    func test_threadIDRoundTrip() {
+        let rootID = store.add(makeInterpretation("Antigravity"), model: "deepseek-chat")
+        store.add(
+            Interpretation(
+                term: "有什么优势",
+                content: FollowUpPrompt.historyContent(answer: "回答", about: "Antigravity"),
+                source: .llm
+            ),
+            model: nil, fingerprint: nil, threadID: rootID
+        )
+        store.flush()
+
+        let reloaded = TestHelpers.makeStore(in: directory)
+        XCTAssertEqual(reloaded.entries.count, 2)
+        XCTAssertEqual(reloaded.entries.first?.threadID, rootID, "追问挂在词条下")
+        XCTAssertNil(reloaded.entries.last?.threadID, "词条自身不是追问")
+    }
+
+    /// 删除词条级联删除其全部追问；删除单轮追问只影响那一轮
+    func test_removeThreadCascadesRounds() {
+        let rootID = store.add(makeInterpretation("helm"), model: nil)
+        store.add(
+            Interpretation(term: "问题一", content: "_针对：helm_\n\n回答一", source: .llm),
+            model: nil, fingerprint: nil, threadID: rootID
+        )
+        store.add(
+            Interpretation(term: "问题二", content: "_针对：helm_\n\n回答二", source: .llm),
+            model: nil, fingerprint: nil, threadID: rootID
+        )
+        store.flush()
+
+        store.remove(id: rootID)
+        XCTAssertTrue(store.entries.isEmpty, "词条与追问一起删除")
+        store.flush()
+        XCTAssertEqual(TestHelpers.makeStore(in: directory).entries.count, 0)
+
+        // 单轮删除：词条保留，只去掉那一轮
+        let keptRoot = store.add(makeInterpretation("ingress"), model: nil)
+        let roundID = store.add(
+            Interpretation(term: "只留词条", content: "_针对：ingress_\n\n回答", source: .llm),
+            model: nil, fingerprint: nil, threadID: keptRoot
+        )
+        store.remove(id: roundID)
+        XCTAssertEqual(store.entries.map(\.id), [keptRoot])
+    }
 }

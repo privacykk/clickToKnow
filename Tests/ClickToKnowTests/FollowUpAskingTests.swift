@@ -208,13 +208,40 @@ final class FollowUpAskingTests: XCTestCase {
         ]
     }
 
-    /// 只回传最近 `maxHistoryTurns` 轮：再多只是线性抬 token 与延迟
+    /// 默认只回传最近若干轮：再多只是线性抬 token 与延迟
     func test_historyForRequestKeepsOnlyRecentTurns() {
         let turns = (1...12).map { FollowUpTurn(question: "问\($0)", answer: "答\($0)") }
         let kept = FollowUpPrompt.historyForRequest(turns)
-        XCTAssertEqual(kept.count, FollowUpPrompt.maxHistoryTurns)
+        XCTAssertEqual(kept.count, AppConfig.defaultFollowUpHistoryTurns)
         XCTAssertEqual(kept.first?.question, "问5")
         XCTAssertEqual(kept.last?.question, "问12")
+    }
+
+    /// 轮数可配：按传入上限取最近 N 轮；0 或负数表示每问独立、不带上文
+    func test_historyForRequestRespectsConfiguredLimit() {
+        let turns = (1...5).map { FollowUpTurn(question: "问\($0)", answer: "答\($0)") }
+        XCTAssertEqual(FollowUpPrompt.historyForRequest(turns, limit: 3).map(\.question), ["问3", "问4", "问5"])
+        XCTAssertEqual(FollowUpPrompt.historyForRequest(turns, limit: 99).count, 5, "上限大于轮数时全量回传")
+        XCTAssertTrue(FollowUpPrompt.historyForRequest(turns, limit: 0).isEmpty)
+        XCTAssertTrue(FollowUpPrompt.historyForRequest(turns, limit: -1).isEmpty)
+    }
+
+    /// 轮数放开后由字符预算兜底：超出预算时从最早轮次丢弃，最近轮次优先保留
+    func test_historyForRequestTrimsOldestTurnsOverCharacterBudget() {
+        let turns = [
+            FollowUpTurn(question: "问1", answer: String(repeating: "答", count: 6_000)),
+            FollowUpTurn(question: "问2", answer: String(repeating: "答", count: 6_000)),
+            FollowUpTurn(question: "问3", answer: "短答"),
+        ]
+        let kept = FollowUpPrompt.historyForRequest(turns, limit: 10, characterBudget: 9_000)
+        XCTAssertEqual(kept.map(\.question), ["问2", "问3"], "最早的一轮先被丢弃")
+    }
+
+    /// 单轮就超预算：仍保留最近一轮，否则把轮数调大反而丢掉当前语境
+    func test_historyForRequestKeepsLatestTurnEvenOverBudget() {
+        let turns = [FollowUpTurn(question: "问1", answer: String(repeating: "答", count: 50_000))]
+        let kept = FollowUpPrompt.historyForRequest(turns, limit: 5)
+        XCTAssertEqual(kept.count, 1)
     }
 
     /// OpenAI 兼容：历史按 user/assistant 交替插在 system 与当前问题之间，顺序原样

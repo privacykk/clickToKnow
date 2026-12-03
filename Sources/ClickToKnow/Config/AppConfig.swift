@@ -56,6 +56,8 @@ final class AppConfig {
         static let showsFollowUpPrompt = "showsFollowUpPrompt"
         static let pinsFollowUpPanel = "pinsFollowUpPanel"
         static let followUpShortcuts = "followUpShortcuts"
+        static let followUpHistoryTurns = "followUpHistoryTurns"
+        static let contextCharacterLimit = "contextCharacterLimit"
         static let historyRetentionLimit = "historyRetentionLimit"
         static let reusesQueryHistory = "reusesQueryHistory"
     }
@@ -610,6 +612,36 @@ final class AppConfig {
         }
     }
 
+    /// 追问回传给模型的默认历史轮数
+    static let defaultFollowUpHistoryTurns = 8
+    /// 可输入范围：0 = 每问独立、不带上文；上限给到手输足够大，不再用「20 轮」这种硬顶卡住用户。
+    /// 真正的护栏是 `FollowUpPrompt.maxHistoryCharacters` 字符预算——轮数再多也只回传预算内的最近若干轮，
+    /// 不会让 token 与延迟随设置值无限膨胀。
+    static let followUpHistoryTurnsRange = 0...9999
+
+    /// 追问面板每次请求回传的已往问答轮数（默认 8）。
+    /// 与入口开关同属纯行为开关：不改变释义内容、不进释义缓存键（追问本就不进缓存），
+    /// 因此刻意不广播——面板在每次发送时实时读取，改完下一问即生效，也不会打断正在展示的弹窗。
+    /// 手改持久化值越界时按 `followUpHistoryTurnsRange` 收敛，负数不会变成「全部回传」。
+    var followUpHistoryTurns: Int {
+        get {
+            guard let stored = defaults.object(forKey: Key.followUpHistoryTurns) as? Int else {
+                return Self.defaultFollowUpHistoryTurns
+            }
+            return Self.clampedFollowUpHistoryTurns(stored)
+        }
+        set {
+            let clamped = Self.clampedFollowUpHistoryTurns(newValue)
+            guard clamped != followUpHistoryTurns else { return }
+            defaults.set(clamped, forKey: Key.followUpHistoryTurns)
+        }
+    }
+
+    /// 轮数收敛（读侧兜底手改损坏值）：低于下限归 0，高于上限截断
+    static func clampedFollowUpHistoryTurns(_ value: Int) -> Int {
+        min(max(value, followUpHistoryTurnsRange.lowerBound), followUpHistoryTurnsRange.upperBound)
+    }
+
     /// 追问面板的快捷提示词列表（JSON 持久化）；未设置或数据损坏时回落默认四条。
     /// 写入时去空白、丢弃文案或提示词为空的条目并截断到上限，读取侧再兜底一次防手改损坏。
     var followUpShortcuts: [FollowUpShortcut] {
@@ -649,6 +681,34 @@ final class AppConfig {
     var sendsQueryContext: Bool {
         get { defaults.object(forKey: Key.sendsQueryContext) as? Bool ?? true }
         set { setPrivacyFlag(newValue, forKey: Key.sendsQueryContext, previous: sendsQueryContext) }
+    }
+
+    /// 选区前后文各截取的默认字符数（与 `AXSelectionReader` 的取词默认值同源）
+    static let defaultContextCharacterLimit = 200
+    /// 可配置范围：0 = 不取前后文（但选中文字仍会发送）；上限 2000 字符足够覆盖段落级语境
+    static let contextCharacterLimitRange = 0...2000
+
+    /// 上下文取词长度：选区前后各截取多少个字符。
+    /// 它改变实际发送给模型的内容（因而进入缓存键），不是纯 UI 开关：
+    /// 写入后与其它隐私开关一样广播，让 AppDelegate 清空缓存并收掉按旧上下文查出的弹窗。
+    /// 手改持久化值越界时按 `contextCharacterLimitRange` 收敛。
+    var contextCharacterLimit: Int {
+        get {
+            guard let stored = defaults.object(forKey: Key.contextCharacterLimit) as? Int else {
+                return Self.defaultContextCharacterLimit
+            }
+            return Self.clampedContextCharacterLimit(stored)
+        }
+        set {
+            let clamped = Self.clampedContextCharacterLimit(newValue)
+            guard clamped != contextCharacterLimit else { return }
+            defaults.set(clamped, forKey: Key.contextCharacterLimit)
+            NotificationCenter.default.post(name: Self.privacyChangedNotification, object: self)
+        }
+    }
+
+    static func clampedContextCharacterLimit(_ value: Int) -> Int {
+        min(max(value, contextCharacterLimitRange.lowerBound), contextCharacterLimitRange.upperBound)
     }
 
     /// 历史保留条数（默认 500；只接受 HistoryRetention 档位，损坏值回落到默认档）。

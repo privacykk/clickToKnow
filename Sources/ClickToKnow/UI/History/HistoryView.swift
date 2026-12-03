@@ -357,8 +357,8 @@ struct HistoryView: View {
                 ForEach(listing.sections) { section in
                     groupHeader(section)
                     if !collapsedDays.contains(section.id) {
-                        ForEach(section.entries) { entry in
-                            row(entry)
+                        ForEach(section.threads) { thread in
+                            row(thread)
                         }
                     }
                 }
@@ -368,16 +368,16 @@ struct HistoryView: View {
             .onDisappear { listProxy = nil }
             .onMoveCommand { direction in moveSelection(direction) }
             .onDeleteCommand {
-                guard let entry = selectedEntry else { return }
-                delete(entry)
+                guard let thread = selectedThread else { return }
+                delete(thread)
             }
         }
     }
 
-    /// 方向键在「展开中的条目」里上下移动选中项（折叠组内的行不可见，不参与导航）。
+    /// 方向键在「展开中的线程」里上下移动选中项（折叠组内的行不可见，不参与导航）。
     /// 键盘导航后主动滚到目标行：折叠 / 筛选后目标行可能在可视区外，不滚会「选中但看不见」。
     private func moveSelection(_ direction: MoveCommandDirection) {
-        let rows = listing.expandedEntries(collapsedDays: collapsedDays)
+        let rows = listing.visibleThreads(collapsedDays: collapsedDays)
         guard !rows.isEmpty else { return }
         let current = rows.firstIndex { $0.id == selection } ?? -1
         let next: Int
@@ -408,7 +408,7 @@ struct HistoryView: View {
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.primary)
             Spacer(minLength: 6)
-            Text("\(section.entries.count)")
+            Text("\(section.recordCount)")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(tint)
                 .padding(.horizontal, 7)
@@ -452,42 +452,53 @@ struct HistoryView: View {
             }
         }
         .accessibilityAddTraits(.isButton)
-        .accessibilityLabel("\(section.title)，\(section.entries.count) 条，\(collapsed ? "已折叠" : "已展开")")
+        .accessibilityLabel("\(section.title)，\(section.recordCount) 条，\(collapsed ? "已折叠" : "已展开")")
     }
 
     /// 列表行统一内边距：分组标题色带与条目卡片必须同宽同起点，
     /// 否则在带行内边距的 sidebar 样式下标题会比内容窄一截（实机反馈）。
     private static let listRowInsets = EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8)
 
-    /// 单行：来源徽标 + 词条/时间、来源与模型、释义首行预览；悬停轻量高亮
-    private func row(_ entry: HistoryEntry) -> some View {
-        let source = Self.presentation(of: entry)
+    /// 单行（一个词条）：来源徽标 + 词条/时间、来源与模型、释义首行预览、追问轮数；
+    /// 追问不再各占一行——行右侧的「N 轮追问」胶囊提示详情里还有多轮对话可读
+    private func row(_ thread: HistoryListing.Thread) -> some View {
+        let entry = thread.primaryEntry
+        let source = entry.map(Self.presentation(of:))
         return HStack(alignment: .top, spacing: CTKSpacing.m) {
-            sourceBadge(source)
-                .padding(.top, 1)
+            if let source {
+                sourceBadge(source)
+                    .padding(.top, 1)
+            }
             VStack(alignment: .leading, spacing: CTKSpacing.xs) {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    Text(entry.term)
+                    Text(thread.title)
                         .font(.system(size: 13, weight: .semibold))
                         .lineLimit(1)
-                    if entry.isFavorite {
+                    if thread.isFavorite {
                         Image(systemName: "star.fill")
                             .font(.system(size: CTKFont.badge))
                             .accessibilityLabel("已收藏")
                             .foregroundStyle(CTKColor.favorite)
                     }
                     Spacer(minLength: 6)
-                    Text(entry.date.formatted(date: .omitted, time: .shortened))
+                    Text(thread.latestDate.formatted(date: .omitted, time: .shortened))
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
 
-                Text(source.label)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    if let source {
+                        Text(source.label)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    if thread.hasRounds {
+                        roundCountChip(thread.rounds.count)
+                    }
+                }
 
-                let preview = listing.previews[entry.id] ?? ""
+                let preview = entry.flatMap { listing.previews[$0.id] } ?? ""
                 if !preview.isEmpty {
                     Text(preview)
                         .font(.caption)
@@ -501,9 +512,9 @@ struct HistoryView: View {
         .background(
             RoundedRectangle(cornerRadius: CTKRadius.small)
                 .fill(
-                    selection == entry.id
+                    selection == thread.id
                         ? CTKColor.selectedFill
-                        : Color.primary.opacity(hoveredID == entry.id ? 0.05 : 0)
+                        : Color.primary.opacity(hoveredID == thread.id ? 0.05 : 0)
                 )
         )
         // 与分组标题共用同一套行内边距：色带与卡片同宽同起点；
@@ -513,22 +524,41 @@ struct HistoryView: View {
         .listRowSeparator(.hidden)
         .contentShape(Rectangle())
         .onTapGesture {
-            selection = entry.id
+            selection = thread.id
         }
         .onHover { inside in
             // 离开只清自己的悬停态，避免快速划过时把新行的悬停误清掉
             if inside {
-                hoveredID = entry.id
-            } else if hoveredID == entry.id {
+                hoveredID = thread.id
+            } else if hoveredID == thread.id {
                 hoveredID = nil
             }
         }
         .contextMenu {
-            Button("复制释义") { copy(entry) }
-            Button(entry.isFavorite ? "取消收藏" : "收藏") { HistoryStore.shared.toggleFavorite(id: entry.id) }
+            if let entry {
+                Button("复制释义") { copy(entry) }
+            }
+            Button(thread.isFavorite ? "取消收藏" : "收藏") { toggleFavorite(thread) }
             Divider()
-            Button("删除", role: .destructive) { delete(entry) }
+            Button(thread.hasRounds ? "删除词条及 \(thread.rounds.count) 轮追问" : "删除", role: .destructive) {
+                delete(thread)
+            }
         }
+    }
+
+    /// 追问轮数胶囊：让「这一行背后还有对话」在列表层面可见，不用点开才知道
+    private func roundCountChip(_ count: Int) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: "text.bubble")
+                .font(.system(size: CTKFont.badge))
+            Text("\(count) 轮追问")
+                .font(.caption2)
+        }
+        .foregroundStyle(Color.accentColor)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 1)
+        .background(Color.accentColor.opacity(0.12), in: Capsule())
+        .accessibilityLabel("含 \(count) 轮追问")
     }
 
     /// 来源徽标：图标落在来源色浅底圆角块里，列表扫读时一眼区分大模型 / 词典
@@ -567,11 +597,12 @@ struct HistoryView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// 底部状态栏：总数 / 筛选计数 + 操作反馈（带结果图标，成功/失败一眼可辨）
+    /// 底部状态栏：总数 / 筛选计数 + 操作反馈（带结果图标，成功/失败一眼可辨）。
+    /// 追问归入词条后列表行数少于记录数，多出来的部分单独标出，避免「怎么少了」的错觉
     private func footer(filtersActive: Bool) -> some View {
         let summary = filtersActive
             ? "共 \(entries.count) 条 · 筛选后 \(listing.visible.count) 条"
-            : "共 \(entries.count) 条记录"
+            : "共 \(entries.count) 条记录" + threadCountSuffix
         return VStack(spacing: 0) {
             Divider()
             HStack(spacing: 6) {
@@ -602,75 +633,163 @@ struct HistoryView: View {
 
     // MARK: - 右侧详情
 
-    /// 详情区：有选中条目展示全文，否则给出引导
+    /// 详情区：有选中词条 / 记录展示全文，否则给出引导
     @ViewBuilder
     private var detail: some View {
-        if let entry = selectedEntry {
-            detailView(entry)
+        if let thread = selectedThread {
+            detailView(thread)
         } else {
             placeholder
         }
     }
 
-    /// 详情正文：标题行（词条 + 收藏 + 操作）+ 元信息胶囊 + 卡片化 Markdown 内容
-    private func detailView(_ entry: HistoryEntry) -> some View {
-        let source = Self.presentation(of: entry)
+    /// 详情正文：词条标题与操作 + 元信息胶囊 + 释义卡片 + 多轮追问对话
+    private func detailView(_ thread: HistoryListing.Thread) -> some View {
+        let entry = thread.primaryEntry
+        let source = entry.map(Self.presentation(of:))
         return ScrollView {
             VStack(alignment: .leading, spacing: CTKSpacing.xl) {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: CTKSpacing.m) {
-                        Text(entry.term)
+                        Text(thread.title)
                             .font(.title2.bold())
                             .textSelection(.enabled)
                         Button {
-                            HistoryStore.shared.toggleFavorite(id: entry.id)
+                            toggleFavorite(thread)
                         } label: {
-                            Image(systemName: entry.isFavorite ? "star.fill" : "star")
+                            Image(systemName: thread.isFavorite ? "star.fill" : "star")
                                 .font(.system(size: CTKFont.title))
-                                .foregroundStyle(entry.isFavorite ? CTKColor.favorite : Color.secondary)
+                                .foregroundStyle(thread.isFavorite ? CTKColor.favorite : Color.secondary)
                         }
                         .buttonStyle(.plain)
-                        .help(entry.isFavorite ? "取消收藏" : "收藏")
+                        .help(thread.isFavorite ? "取消收藏" : "收藏")
                         Spacer(minLength: 12)
-                        Button {
-                            copy(entry)
-                        } label: {
-                            Label("复制", systemImage: "doc.on.doc")
+                        if let root = thread.root {
+                            Button {
+                                copy(root)
+                            } label: {
+                                Label("复制", systemImage: "doc.on.doc")
+                            }
+                            .buttonStyle(.bordered)
+                            .help("复制释义正文")
                         }
-                        .buttonStyle(.bordered)
-                        .help("复制释义正文")
                         Button(role: .destructive) {
-                            delete(entry)
+                            delete(thread)
                         } label: {
                             Label("删除", systemImage: "trash")
                         }
                         .buttonStyle(.bordered)
                         .tint(.red)
-                        .help("删除这条记录")
+                        .help(thread.hasRounds ? "删除词条及其全部追问" : "删除这条记录")
                     }
 
                     HStack(spacing: CTKSpacing.m) {
-                        metaChip(systemImage: source.icon, text: source.label, color: source.color)
-                        metaChip(
-                            systemImage: "clock",
-                            text: entry.date.formatted(date: .abbreviated, time: .shortened),
-                            color: .secondary
-                        )
+                        if let source, let entry {
+                            metaChip(systemImage: source.icon, text: source.label, color: source.color)
+                            metaChip(
+                                systemImage: "clock",
+                                text: entry.date.formatted(date: .abbreviated, time: .shortened),
+                                color: .secondary
+                            )
+                        }
+                        if thread.hasRounds {
+                            metaChip(
+                                systemImage: "text.bubble",
+                                text: "\(thread.rounds.count) 轮追问",
+                                color: .accentColor
+                            )
+                        }
                     }
                 }
 
-                // 释义正文落在浅色卡片里，与窗口底色拉开层次，长文阅读更聚焦
-                MarkdownText(markdown: entry.content)
-                    .padding(18)
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: CTKRadius.card))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: CTKRadius.card)
-                            .strokeBorder(Color.primary.opacity(0.07))
-                    )
+                // 释义正文落在浅色卡片里，与窗口底色拉开层次，长文阅读更聚焦。
+                // 词条被裁剪 / 删除后只剩追问，此时直接从对话读起
+                if let root = thread.root {
+                    MarkdownText(markdown: root.content)
+                        .padding(18)
+                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: CTKRadius.card))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: CTKRadius.card)
+                                .strokeBorder(Color.primary.opacity(0.07))
+                        )
+                }
+
+                if thread.hasRounds {
+                    conversationSection(thread.rounds)
+                }
             }
             .padding(CTKSpacing.xxl)
         }
         .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    /// 多轮追问：按发生顺序排成对话卡片（旧 → 新），每轮可单独收藏 / 复制 / 删除
+    private func conversationSection(_ rounds: [HistoryEntry]) -> some View {
+        VStack(alignment: .leading, spacing: CTKSpacing.l) {
+            HStack(spacing: 6) {
+                Image(systemName: "bubble.left.and.text.bubble.right")
+                    .font(.system(size: CTKFont.secondary))
+                    .foregroundStyle(Color.accentColor)
+                Text("追问对话 · \(rounds.count) 轮")
+                    .font(.headline)
+                Spacer(minLength: 0)
+            }
+            VStack(alignment: .leading, spacing: CTKSpacing.l) {
+                ForEach(rounds) { round in
+                    roundCard(round)
+                }
+            }
+        }
+    }
+
+    /// 单轮追问：问题 + 时间 + 收藏 / 删除；回答正文去掉只服务于归组导出的「针对」标记
+    private func roundCard(_ round: HistoryEntry) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: CTKSpacing.m) {
+                Text(round.term)
+                    .font(.callout.weight(.semibold))
+                    .textSelection(.enabled)
+                if round.isFavorite {
+                    Image(systemName: "star.fill")
+                        .font(.system(size: CTKFont.badge))
+                        .foregroundStyle(CTKColor.favorite)
+                }
+                Spacer(minLength: 8)
+                Text(round.date.formatted(date: .omitted, time: .shortened))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                Button {
+                    HistoryStore.shared.toggleFavorite(id: round.id)
+                } label: {
+                    Image(systemName: round.isFavorite ? "star.fill" : "star")
+                        .font(.system(size: CTKFont.badge))
+                        .foregroundStyle(round.isFavorite ? CTKColor.favorite : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .help(round.isFavorite ? "取消收藏" : "收藏这一轮")
+                Button(role: .destructive) {
+                    delete(round)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: CTKFont.badge))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("删除这一轮追问")
+            }
+            MarkdownText(markdown: FollowUpPrompt.historyAnswer(in: round.content))
+                .padding(14)
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: CTKRadius.card))
+                .overlay(
+                    RoundedRectangle(cornerRadius: CTKRadius.card)
+                        .strokeBorder(Color.primary.opacity(0.07))
+                )
+        }
+        .padding(14)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: CTKRadius.card))
+        .contextMenu {
+            Button("复制回答") { copyAnswer(round) }
+        }
     }
 
     /// 元信息胶囊（来源 / 时间）：浅底 + 同色细描边
@@ -763,10 +882,16 @@ struct HistoryView: View {
 
     private var hasActiveFilters: Bool { filter.isActive || favoritesOnly }
 
-    /// 当前选中条目（id 索引 O(1) 查找；在全量里找，避免筛选瞬间详情闪烁）
-    private var selectedEntry: HistoryEntry? {
+    /// 底部文案里「追问已归入词条」的说明：没有追问时为空串，不打扰原有文案
+    private var threadCountSuffix: String {
+        guard listing.threads.count != entries.count else { return "" }
+        return " · \(listing.threads.count) 个词条"
+    }
+
+    /// 当前选中线程（id 索引 O(1) 查找；一个词条行对应词条 + 全部追问）
+    private var selectedThread: HistoryListing.Thread? {
         guard let selection else { return nil }
-        return listing.entriesByID[selection]
+        return listing.threadsByID[selection]
     }
 
     /// 重算一次性派生结果（数据 / 筛选 / 收藏开关变化时调用）
@@ -806,8 +931,8 @@ struct HistoryView: View {
 
     /// 筛选变化后，若选中项不在结果里则自动落到首条，避免详情与列表脱节
     private func reconcileSelection() {
-        guard let selection, listing.visible.contains(where: { $0.id == selection }) else {
-            self.selection = listing.visible.first?.id
+        guard let selection, listing.threads.contains(where: { $0.id == selection }) else {
+            self.selection = listing.threads.first?.id
             return
         }
     }
@@ -881,10 +1006,29 @@ struct HistoryView: View {
         }
     }
 
-    /// 删除单条（列表会经变更通知自动刷新，选中项顺延到首条）
-    private func delete(_ entry: HistoryEntry) {
-        HistoryStore.shared.remove(id: entry.id)
-        showNotice("已删除「\(entry.term)」")
+    /// 删除一个词条：挂在该词条下的追问由 HistoryStore 级联删除，列表经变更通知自动刷新
+    private func delete(_ thread: HistoryListing.Thread) {
+        HistoryStore.shared.remove(id: thread.id)
+        let suffix = thread.hasRounds ? "及 \(thread.rounds.count) 轮追问" : ""
+        showNotice("已删除「\(thread.title)」\(suffix)")
+    }
+
+    /// 删除单轮追问（词条本身保留）
+    private func delete(_ round: HistoryEntry) {
+        HistoryStore.shared.remove(id: round.id)
+        showNotice("已删除一轮追问")
+    }
+
+    /// 收藏 / 取消收藏整个词条对话：已收藏（词条或任一轮追问）时全部取消，
+    /// 否则收藏词条本身；词条被裁剪时落到第一条追问
+    private func toggleFavorite(_ thread: HistoryListing.Thread) {
+        if thread.isFavorite {
+            for entry in thread.entries where entry.isFavorite {
+                HistoryStore.shared.toggleFavorite(id: entry.id)
+            }
+        } else if let target = thread.favoriteTarget {
+            HistoryStore.shared.toggleFavorite(id: target.id)
+        }
     }
 
     /// 清空全部（已二次确认）
@@ -901,6 +1045,14 @@ struct HistoryView: View {
         pasteboard.clearContents()
         pasteboard.setString(entry.content, forType: .string)
         showNotice("已复制释义")
+    }
+
+    /// 复制单轮追问的回答（去掉归组用的「针对」标记）
+    private func copyAnswer(_ round: HistoryEntry) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(FollowUpPrompt.historyAnswer(in: round.content), forType: .string)
+        showNotice("已复制回答")
     }
 
     /// 底部短提示，3 秒后自动消失

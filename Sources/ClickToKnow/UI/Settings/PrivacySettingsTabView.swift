@@ -11,6 +11,8 @@ struct PrivacySettingsTabView: View {
     private let config = AppConfig.shared
     @State private var localOnly = AppConfig.shared.localDictionaryOnly
     @State private var sendsContext = AppConfig.shared.sendsQueryContext
+    /// 选区前后各截取的字符数（0 = 不取上下文，但选中文字仍会发送）
+    @State private var contextLimit = AppConfig.shared.contextCharacterLimit
     @State private var recordsHistory = AppConfig.shared.recordsQueryHistory
     @State private var reusesHistory = AppConfig.shared.reusesQueryHistory
     @State private var blockedApps = AppConfig.shared.customBlacklistedBundleIDs
@@ -109,7 +111,20 @@ struct PrivacySettingsTabView: View {
                 Toggle("向大模型发送选区前后文", isOn: $sendsContext)
                     .disabled(localOnly)
                     .onChange(of: sendsContext) { config.sendsQueryContext = $0 }
+                NumericSettingField(
+                    title: "前后文字符数",
+                    unit: "字",
+                    value: $contextLimit,
+                    range: AppConfig.contextCharacterLimitRange,
+                    step: 50
+                )
+                .disabled(localOnly || !sendsContext)
+                .help("可手输 0–2000 后按 ⏎ 生效：选区两端各取 N 个字符作为上下文；0 = 不发送前后文。")
+                .onChange(of: contextLimit) { config.contextCharacterLimit = $0 }
                 Text("关闭前后文后，大模型查询仍会发送选中的文字。手动测试连接和拉取模型仍会访问配置的端点。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Text("前后文按选区两端各截取 N 个字符，供模型判断语境；数字越大越准，也越费 token。改为 0 等同不发送。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

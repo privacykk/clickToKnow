@@ -16,12 +16,16 @@ struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
     var favorite: Bool?
     /// 查询指纹（不含密钥的条件摘要）。旧 JSON 迁移来的记录没有指纹：只能浏览，不参与自动复用
     var fingerprint: String?
+    /// 追问记录挂靠的词条 id（线程根）。释义记录自身为 nil；
+    /// 旧的追问数据没有该字段，历史列表按正文里的「针对」标记兜底归组
+    var threadID: HistoryEntry.ID?
     var isFavorite: Bool { favorite == true }
 
     /// date/id 缺省自动生成，常规写入无需关心
     init(
         term: String, content: String, source: String, model: String?,
-        date: Date = Date(), id: UUID = UUID(), favorite: Bool? = nil, fingerprint: String? = nil
+        date: Date = Date(), id: UUID = UUID(), favorite: Bool? = nil, fingerprint: String? = nil,
+        threadID: HistoryEntry.ID? = nil
     ) {
         self.id = id
         self.term = term
@@ -31,5 +35,6 @@ struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
         self.date = date
         self.favorite = favorite
         self.fingerprint = fingerprint
+        self.threadID = threadID
     }
 }

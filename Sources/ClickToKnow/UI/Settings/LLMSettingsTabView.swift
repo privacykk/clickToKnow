@@ -16,6 +16,8 @@ struct LLMSettingsTabView: View {
     @State private var showsFollowUp = AppConfig.shared.showsFollowUpPrompt
     /// 追问面板常驻开关（同为纯 UI 开关，面板与释义弹窗在判定时实时读取）
     @State private var pinsFollowUp = AppConfig.shared.pinsFollowUpPanel
+    /// 追问回传给模型的历史轮数（0 = 每问独立、不带上文）
+    @State private var followUpTurns = AppConfig.shared.followUpHistoryTurns
     /// 追问快捷提示词摘要（弹窗保存后从 AppConfig 重新拉取）
     @State private var followUpShortcuts = AppConfig.shared.followUpShortcuts
     @State private var followUpEditorPresented = false
@@ -107,6 +109,14 @@ struct LLMSettingsTabView: View {
                     .help("追问面板里的快捷按钮：点一下把提示词填入输入框。")
                     Toggle("追问面板常驻", isOn: persisted($pinsFollowUp) { AppConfig.shared.pinsFollowUpPanel = $0 })
                         .help("打开后，问完不会因点击别处而消失：追问面板与释义弹窗都保持显示，直到点 × 或按 Esc。")
+                    NumericSettingField(
+                        title: "回传对话轮数",
+                        unit: "轮",
+                        value: persisted($followUpTurns) { AppConfig.shared.followUpHistoryTurns = $0 },
+                        range: AppConfig.followUpHistoryTurnsRange
+                    )
+                    .help("可手输 0–9999 后按 ⏎ 生效；实际回传还受 \(FollowUpPrompt.maxHistoryCharacters) 字符预算约束，"
+                          + "超出时从最早轮次丢弃。0 = 每问独立、不带上文。下一问生效。")
                 }
                 Toggle("流式显示释义", isOn: persisted($streamsResults) { AppConfig.shared.streamsLLMResults = $0 })
                     .help("如果 API 端点或代理仅支持整包响应，可关闭此项。")

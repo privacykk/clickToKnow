@@ -65,10 +65,11 @@ final class HistoryListingTests: XCTestCase {
         )
         XCTAssertEqual(listing.sections.count, 3)
         XCTAssertEqual(listing.sections[0].title, "今天")
-        XCTAssertEqual(listing.sections[0].entries.map(\.term), ["a", "b"])
+        XCTAssertEqual(listing.sections[0].threads.map(\.title), ["a", "b"])
         XCTAssertEqual(listing.sections[1].title, "昨天")
-        XCTAssertEqual(listing.sections[1].entries.map(\.term), ["c"])
-        XCTAssertEqual(listing.sections[2].entries.map(\.term), ["d"])
+        XCTAssertEqual(listing.sections[1].threads.map(\.title), ["c"])
+        XCTAssertEqual(listing.sections[2].threads.map(\.title), ["d"])
+        XCTAssertEqual(listing.sections[2].recordCount, 1)
         XCTAssertFalse(listing.sections[2].title.isEmpty)
         XCTAssertNotEqual(listing.sections[2].title, "今天")
         XCTAssertNotEqual(listing.sections[2].title, "昨天")
@@ -76,7 +77,7 @@ final class HistoryListingTests: XCTestCase {
         XCTAssertEqual(Set(listing.sections.map(\.id)).count, 3)
     }
 
-    /// 展开条目派生：保持分组与组内顺序，折叠组整组剔除（方向键导航只在可见行移动）
+    /// 展开线程派生：保持分组与组内顺序，折叠组整组剔除（方向键导航只在可见行移动）
     func test_expandedEntriesSkipsCollapsedDays() {
         let entries = [
             entry("a", offset: -60),                    // 今天
@@ -88,15 +89,15 @@ final class HistoryListingTests: XCTestCase {
             entries: entries, filter: HistoryFilter(), favoritesOnly: false,
             calendar: calendar, now: now
         )
-        XCTAssertEqual(listing.expandedEntries(collapsedDays: []).map(\.term), ["a", "b", "c", "d"])
+        XCTAssertEqual(listing.visibleThreads(collapsedDays: []).map(\.title), ["a", "b", "c", "d"])
 
         let yesterday = calendar.startOfDay(for: now.addingTimeInterval(-86_400))
         XCTAssertEqual(
-            listing.expandedEntries(collapsedDays: [yesterday]).map(\.term), ["a", "b", "d"],
+            listing.visibleThreads(collapsedDays: [yesterday]).map(\.title), ["a", "b", "d"],
             "折叠组整组剔除，其余顺序不变"
         )
-        XCTAssertEqual(
-            listing.expandedEntries(collapsedDays: Set(listing.sections.map(\.id))), [],
+        XCTAssertTrue(
+            listing.visibleThreads(collapsedDays: Set(listing.sections.map(\.id))).isEmpty,
             "全部折叠时导航空集，不崩溃"
         )
     }
@@ -197,5 +198,153 @@ final class HistoryFilterShortCircuitTests: XCTestCase {
             HistoryFilter(query: "KUBERNETES", source: .all).apply(to: entries).map(\.term), ["pod"]
         )
         XCTAssertTrue(HistoryFilter(query: "数据库", source: .all).apply(to: entries).isEmpty)
+    }
+}
+
+/// 多轮追问归组：一个词条 + 它的全部追问 = 一行，追问不再各占一行；
+/// 旧数据（无 threadID）按正文标记恢复，词条被裁剪后追问仍成组。
+final class HistoryThreadGroupingTests: XCTestCase {
+    private var calendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        return calendar
+    }()
+    private let now = Date(timeIntervalSince1970: 1_700_000_000)
+
+    private func root(_ term: String, offset: TimeInterval, content: String = "释义") -> HistoryEntry {
+        HistoryEntry(
+            term: term, content: content, source: "llm", model: nil,
+            date: now.addingTimeInterval(offset)
+        )
+    }
+
+    private func round(
+        _ question: String, about subject: String, threadID: UUID?,
+        offset: TimeInterval, content: String = "回答", favorite: Bool = false
+    ) -> HistoryEntry {
+        HistoryEntry(
+            term: question,
+            content: FollowUpPrompt.historyContent(answer: content, about: subject),
+            source: "llm", model: nil,
+            date: now.addingTimeInterval(offset), favorite: favorite, threadID: threadID
+        )
+    }
+
+    /// 显式 threadID：多轮追问归入同一行，列表行数 = 词条数
+    func test_roundsGroupUnderWordByThreadID() {
+        let word = root("Antigravity", offset: -300)
+        let first = round("有什么优势", about: "Antigravity", threadID: word.id, offset: -200)
+        let second = round("相比较 trae 呢", about: "Antigravity", threadID: word.id, offset: -100)
+        // 存储是新 → 旧
+        let entries = [second, first, word]
+
+        let listing = HistoryListing(
+            entries: entries, filter: HistoryFilter(), favoritesOnly: false,
+            calendar: calendar, now: now
+        )
+
+        XCTAssertEqual(listing.threads.count, 1, "一个词条只出一行")
+        let thread = listing.threads.first
+        XCTAssertEqual(thread?.title, "Antigravity")
+        XCTAssertEqual(thread?.root?.id, word.id)
+        XCTAssertEqual(thread?.rounds.map(\.term), ["有什么优势", "相比较 trae 呢"], "追问按发生顺序排列")
+        XCTAssertEqual(thread?.latestDate, second.date, "排序 / 时间显示取最新一轮")
+        XCTAssertEqual(listing.visible.count, 3, "逐条口径（导出 / 筛选计数）不变")
+        XCTAssertEqual(listing.sections.first?.recordCount, 3)
+        XCTAssertEqual(listing.threadsByID[word.id]?.rounds.count, 2)
+    }
+
+    /// 旧数据没有 threadID：按「_针对：…_」标记 + 词条名恢复归属
+    func test_legacyRoundsGroupByContentMarker() {
+        let word = root("MCP", offset: -300)
+        let legacy = round("这个工具怎么样", about: "MCP", threadID: nil, offset: -200)
+        let other = root("pod", offset: -100)
+
+        let listing = HistoryListing(
+            entries: [other, legacy, word], filter: HistoryFilter(), favoritesOnly: false,
+            calendar: calendar, now: now
+        )
+
+        XCTAssertEqual(listing.threads.count, 2)
+        XCTAssertEqual(listing.threads.map(\.title), ["pod", "MCP"], "按最新活动时间新 → 旧")
+        let mcp = listing.threads.first { $0.title == "MCP" }
+        XCTAssertEqual(mcp?.rounds.map(\.term), ["这个工具怎么样"])
+        XCTAssertEqual(mcp?.root?.id, word.id)
+    }
+
+    /// 摘要被截断（以「…」结尾）：按词条名前缀兜底归组
+    func test_legacyTruncatedExcerptMatchesByPrefix() {
+        let longTerm = String(repeating: "被选中的长句", count: 20)
+        let word = root(longTerm, offset: -300)
+        let legacy = round("总结一下", about: longTerm, threadID: nil, offset: -200)
+
+        let listing = HistoryListing(
+            entries: [legacy, word], filter: HistoryFilter(), favoritesOnly: false,
+            calendar: calendar, now: now
+        )
+
+        XCTAssertEqual(listing.threads.count, 1)
+        XCTAssertEqual(listing.threads.first?.rounds.count, 1)
+    }
+
+    /// 词条被裁剪 / 删除后：追问仍按线程归组，标题从标记恢复
+    func test_orphanRoundsKeepThreadWhenRootMissing() {
+        let missingRoot = UUID()
+        let legacy = round("有什么优势", about: "Antigravity", threadID: missingRoot, offset: -100)
+
+        let listing = HistoryListing(
+            entries: [legacy], filter: HistoryFilter(), favoritesOnly: false,
+            calendar: calendar, now: now
+        )
+
+        XCTAssertEqual(listing.threads.count, 1)
+        let thread = listing.threads.first
+        XCTAssertNil(thread?.root)
+        XCTAssertEqual(thread?.title, "Antigravity")
+        XCTAssertEqual(thread?.rounds.count, 1)
+    }
+
+    /// 只有追问命中关键词：整组可见（否则读到半截对话，词条上下文丢失）
+    func test_keywordMatchingOnlyRoundKeepsWholeThreadVisible() {
+        let word = root("helm", offset: -300, content: "包管理器")
+        let roundEntry = round(
+            "retention 怎么配", about: "helm", threadID: word.id, offset: -200, content: "用 retention 参数"
+        )
+        let filter = HistoryFilter(query: "retention", source: .all)
+
+        let listing = HistoryListing(
+            entries: [roundEntry, word], filter: filter, favoritesOnly: false,
+            calendar: calendar, now: now
+        )
+
+        XCTAssertEqual(listing.threads.count, 1)
+        XCTAssertEqual(listing.visible.count, 2, "词条记录一并留在导出 / 计数里")
+        XCTAssertTrue(HistoryFilter().includes(word), "空条件不过滤任何记录")
+    }
+
+    /// 收藏落在追问上：词条行同样保留（收藏筛选按整组判定）
+    func test_favoriteRoundKeepsThreadVisible() {
+        let word = root("helm", offset: -300)
+        let favoriteRound = round(
+            "有什么优势", about: "helm", threadID: word.id, offset: -200, favorite: true
+        )
+
+        let listing = HistoryListing(
+            entries: [favoriteRound, word], filter: HistoryFilter(), favoritesOnly: true,
+            calendar: calendar, now: now
+        )
+
+        XCTAssertEqual(listing.threads.count, 1)
+        XCTAssertTrue(listing.threads.first?.isFavorite == true)
+        XCTAssertEqual(listing.visible.map(\.term), ["有什么优势", "helm"], "整组可见")
+    }
+
+    /// 正文标记的写入 / 解析 / 去标记三条路径必须互相自洽（摘要含下划线也不能切错）
+    func test_historyMarkerRoundTrip() {
+        let content = FollowUpPrompt.historyContent(answer: "回答正文", about: "my_var 是什么")
+        XCTAssertEqual(FollowUpPrompt.historySubject(in: content), "my_var 是什么")
+        XCTAssertEqual(FollowUpPrompt.historyAnswer(in: content), "回答正文")
+        XCTAssertNil(FollowUpPrompt.historySubject(in: "普通释义"), "无标记的释义不是追问")
+        XCTAssertEqual(FollowUpPrompt.historyAnswer(in: "普通释义"), "普通释义")
     }
 }

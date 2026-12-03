@@ -375,8 +375,10 @@ final class FollowUpPanel: NSObject {
         closeRequest() // 再次发送：旧请求立即断连而非仅丢弃结果
         requestGeneration += 1
         let generation = requestGeneration
-        // 本轮请求带上的历史：只取最近若干轮成功往来，失败轮次不进数组
-        let turns = FollowUpPrompt.historyForRequest(history)
+        // 本轮请求带上的历史：只取最近若干轮成功往来（轮数由设置项决定），失败轮次不进数组
+        let turns = FollowUpPrompt.historyForRequest(
+            history, limit: AppConfig.shared.followUpHistoryTurns
+        )
         isSending = true
         updateSendButton()
         setStatus("回答中…")
