@@ -88,8 +88,9 @@ final class FollowUpPanelMetricsTests: XCTestCase {
     func testPanelMetrics() {
         XCTAssertEqual(FollowUpPanelMetrics.width, 460)
         XCTAssertEqual(FollowUpPanelMetrics.inset, 18)
-        XCTAssertEqual(FollowUpPanelMetrics.topInset, 16)
-        XCTAssertEqual(FollowUpPanelMetrics.bottomInset, 16)
+        // 三个分区自带上内边距，主栈贴面板边缘：这里为 0，改动时别忘了同步 resizePanel 的公式
+        XCTAssertEqual(FollowUpPanelMetrics.topInset, 0)
+        XCTAssertEqual(FollowUpPanelMetrics.bottomInset, 0)
         XCTAssertEqual(FollowUpPanelMetrics.inputHeight, 72)
         XCTAssertEqual(FollowUpPanelMetrics.transcriptHeight, 300)
     }
@@ -97,6 +98,135 @@ final class FollowUpPanelMetricsTests: XCTestCase {
     /// 正文宽度 = 面板宽 - 左右留白（输入区与回答区排版都依赖它）
     func testContentWidth() {
         XCTAssertEqual(FollowUpPanelMetrics.contentWidth, 424, accuracy: 0.01)
+    }
+}
+
+/// 输入框排版几何（回归）：文本视图与文本容器宽度必须钉在输入框自身宽度上。
+/// 一旦文本视图被撑宽，整行就不再换行、文字在输入框右边缘被裁掉（实机反馈）。
+final class InputBoxGeometryTests: XCTestCase {
+    private let boxWidth: CGFloat = 424
+    private let longText = String(repeating: "这是一段很长的追问内容用来测试换行。", count: 8)
+
+    private func makeBox() -> InputBox {
+        let box = InputBox(frame: NSRect(x: 0, y: 0, width: boxWidth, height: FollowUpPanelMetrics.inputHeight))
+        box.needsLayout = true
+        box.layoutSubtreeIfNeeded()
+        return box
+    }
+
+    /// 长文本在容器宽度内折行：任何一行都不得超出文本容器宽度
+    func testLongTextWrapsInsideBox() {
+        let box = makeBox()
+        box.textView.string = longText
+        box.needsLayout = true
+        box.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(box.textView.frame.width, boxWidth, accuracy: 0.5)
+        let containerWidth = box.textView.textContainer?.containerSize.width ?? 0
+        XCTAssertEqual(containerWidth, boxWidth - box.textView.textContainerInset.width * 2, accuracy: 0.5)
+        let metrics = lineMetrics(of: box.textView)
+        XCTAssertGreaterThan(metrics.lines, 1, "长文本应折成多行")
+        XCTAssertLessThanOrEqual(metrics.widest, containerWidth + 0.5, "任何一行都不得超出容器宽度")
+    }
+
+    /// 回归：文本视图 / 文本容器被外部撑宽后，下一次布局必须拉回输入框宽度并按新宽度重排
+    func testDriftedWidthIsPulledBackAndRelaidOut() {
+        let box = makeBox()
+        box.textView.string = longText
+        box.needsLayout = true
+        box.layoutSubtreeIfNeeded()
+
+        // 模拟漂移：文本视图与文本容器一起被撑到两倍宽（旧实现下这个状态会一直留着）
+        box.textView.setFrameSize(NSSize(width: boxWidth * 2, height: box.textView.frame.height))
+        box.textView.textContainer?.containerSize = NSSize(
+            width: boxWidth * 2 - box.textView.textContainerInset.width * 2,
+            height: .greatestFiniteMagnitude
+        )
+        box.textView.layoutManager?.ensureLayout(for: box.textView.textContainer!)
+        box.needsLayout = true
+        box.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(box.textView.frame.width, boxWidth, accuracy: 0.5)
+        let containerWidth = box.textView.textContainer?.containerSize.width ?? 0
+        XCTAssertEqual(containerWidth, boxWidth - box.textView.textContainerInset.width * 2, accuracy: 0.5)
+        let metrics = lineMetrics(of: box.textView)
+        XCTAssertGreaterThan(metrics.lines, 1, "拉回宽度后必须重新折行")
+        XCTAssertLessThanOrEqual(metrics.widest, containerWidth + 0.5, "重排后不得留下超出容器宽度的旧行")
+    }
+
+    /// 文本比输入框高时文本视图跟着变高（超出部分在框内滚动），不能停在输入框高度
+    func testTextViewGrowsWithContent() {
+        let box = makeBox()
+        box.textView.string = longText
+        box.needsLayout = true
+        box.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(box.textView.frame.height, FollowUpPanelMetrics.inputHeight)
+    }
+
+    /// 程序化写入（点快捷词填入长提示词）同样要同步几何：直接改 string 不触发 didChangeText
+    func testProgrammaticWriteSyncsGeometryWithoutLayout() {
+        let box = makeBox()
+        box.setText(longText)
+
+        let containerWidth = box.textView.textContainer?.containerSize.width ?? 0
+        let metrics = lineMetrics(of: box.textView)
+        XCTAssertGreaterThan(metrics.lines, 1, "填入的长提示词应折成多行")
+        XCTAssertLessThanOrEqual(metrics.widest, containerWidth + 0.5, "任何一行都不得超出容器宽度")
+        XCTAssertGreaterThan(box.textView.frame.height, FollowUpPanelMetrics.inputHeight)
+    }
+
+    /// 逐行统计行片段数与最宽行（与绘制同源：直接问排版管理器）
+    private func lineMetrics(of textView: NSTextView) -> (lines: Int, widest: CGFloat) {
+        guard let container = textView.textContainer, let manager = textView.layoutManager else {
+            return (0, 0)
+        }
+        manager.ensureLayout(for: container)
+        var lines = 0
+        var widest: CGFloat = 0
+        var glyph = 0
+        while glyph < manager.numberOfGlyphs {
+            var range = NSRange()
+            let rect = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &range)
+            widest = max(widest, rect.width)
+            lines += 1
+            glyph = max(glyph + 1, NSMaxRange(range))
+        }
+        return (lines, widest)
+    }
+}
+
+/// 头部「选中的内容」单行摘要（纯函数）：加引号、折叠空白、空选区兜底、tooltip 限长。
+final class FollowUpSelectionPreviewTests: XCTestCase {
+    func testHeadlineQuotesSelection() {
+        XCTAssertEqual(FollowUpSelectionPreview.headline("hello world"), "「hello world」")
+    }
+
+    /// 换行 / 制表 / 连续空格折叠成单个空格：头部永远只有一行
+    func testHeadlineCollapsesWhitespace() {
+        XCTAssertEqual(
+            FollowUpSelectionPreview.headline("第一行\n第二行\t内容   多余"),
+            "「第一行 第二行 内容 多余」"
+        )
+    }
+
+    func testEmptySelectionFallsBack() {
+        XCTAssertEqual(FollowUpSelectionPreview.headline("   \n\t "), "（未选中内容）")
+    }
+
+    /// 超长选区也只产出一行（截断交给 label），面板高度不随选区长度变化
+    func testLongSelectionStaysSingleLine() {
+        let long = String(repeating: "很长", count: 500)
+        let headline = FollowUpSelectionPreview.headline(long)
+        XCTAssertFalse(headline.contains("\n"))
+        XCTAssertTrue(headline.hasPrefix("「"))
+        XCTAssertTrue(headline.hasSuffix("」"))
+    }
+
+    func testTooltipKeepsFullTextUntilLimit() {
+        let exact = String(repeating: "字", count: 600)
+        XCTAssertEqual(FollowUpSelectionPreview.tooltip(exact), exact)
+        let over = String(repeating: "字", count: 601)
+        XCTAssertEqual(FollowUpSelectionPreview.tooltip(over), exact + "…")
     }
 }
 

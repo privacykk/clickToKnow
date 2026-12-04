@@ -43,7 +43,10 @@ final class FollowUpPanel: NSObject {
     private let stack = DraggableStackView()
     private let titleLabel = NSTextField(labelWithString: "对选中内容提问")
     private let closeButton = IconButton(symbol: "xmark", accessibilityDescription: "关闭")
-    private let subtitleLabel = NSTextField(labelWithString: "")
+    /// 模型名：标题行右端的小字（次要信息，不占第二行）
+    private let modelLabel = NSTextField(labelWithString: "")
+    /// 选中的内容：头部第二行单行摘要，超长截断（完整内容在 tooltip 里）
+    private let selectionLabel = NSTextField(labelWithString: "")
     /// 输入区（自绘圆角描边 + 内嵌 NSTextView）；问题正文在 inputBox.textView 里
     private let inputBox = InputBox()
     private let chipFlow = ChipFlowView()
@@ -55,6 +58,10 @@ final class FollowUpPanel: NSObject {
     private var inputHeightConstraint: NSLayoutConstraint!
     /// 对话记录区高度：固定值，新回答在区内滚动而不是把窗口越撑越高
     private var transcriptHeightConstraint: NSLayoutConstraint!
+
+    /// 标题栏 / 输入区分区的底色：在 popover 材质上再压一层极淡的前景色。
+    /// 亮色下略深、暗色下略亮，两种外观都能和对话区的卡片底色拉开层次。
+    private static let bandFill = NSColor.labelColor.withAlphaComponent(0.05)
 
     private var input: Input?
     /// 已完成的对话轮次（只含成功轮次），下一问连同它一起回传给模型
@@ -122,11 +129,9 @@ final class FollowUpPanel: NSObject {
         backdrop.translatesAutoresizingMaskIntoConstraints = false
 
         stack.orientation = .vertical
-        // 所有行撑满宽度：标题/输入框/快捷词/结果区都按面板宽度布局
-        stack.alignment = .width
-        // 同组元素（标题与模型名、输入框与快捷词）要紧凑，组之间才留白；
-        // 统一大 spacing 会把每一行都推开，面板整体虚高
-        stack.spacing = 8
+        // 分区宽度由下面显式钉满（见 PanelSectionView.addRow 的说明：只靠 .width 对齐会塌）
+        stack.alignment = .leading
+        stack.spacing = 0
         stack.detachesHiddenViews = true
         stack.translatesAutoresizingMaskIntoConstraints = false
 
@@ -138,13 +143,24 @@ final class FollowUpPanel: NSObject {
         closeButton.action = #selector(closeFromButton)
         closeButton.toolTip = "关闭"
 
-        // 模型名是次要信息：贴标题下方 2pt，左对齐，字号小于标题
-        subtitleLabel.font = .systemFont(ofSize: CTKFont.secondary)
-        subtitleLabel.textColor = .secondaryLabelColor
-        subtitleLabel.alignment = .left
-        subtitleLabel.lineBreakMode = .byTruncatingTail
+        // 模型名是次要信息：标题行右端、右对齐、小字号；放不下时截断而不是把标题挤掉
+        modelLabel.font = .systemFont(ofSize: CTKFont.badge)
+        modelLabel.textColor = .tertiaryLabelColor
+        modelLabel.alignment = .right
+        modelLabel.lineBreakMode = .byTruncatingTail
+        modelLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        modelLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        // 头部（标题 / 模型名 / 关闭）同时是拖动把手：显式约束而不是嵌套 NSStackView，
+        // 选中的内容：告诉用户这一轮在问哪段文字；面板宽度固定，超长只截断不换行
+        selectionLabel.font = .systemFont(ofSize: CTKFont.secondary)
+        selectionLabel.textColor = .secondaryLabelColor
+        selectionLabel.alignment = .left
+        selectionLabel.lineBreakMode = .byTruncatingTail
+        selectionLabel.maximumNumberOfLines = 1
+        selectionLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        selectionLabel.setAccessibilityLabel("选中的内容")
+
+        // 头部（标题 / 模型名 / 选中内容 / 关闭）同时是拖动把手：显式约束而不是嵌套 NSStackView，
         // 后者在纵向栈里会把标题拉伸成看起来居中、模型名漂到右边（实机截图问题）
         let header = HeaderView()
         // 无边框面板没有标题栏，给个可发现的提示（指针在头部会变抓手）
@@ -157,7 +173,7 @@ final class FollowUpPanel: NSObject {
                   self.panel.frame.origin != start else { return }
             self.pinnedTopLeft = NSPoint(x: self.panel.frame.minX, y: self.panel.frame.maxY)
         }
-        for view in [titleLabel, closeButton, subtitleLabel] {
+        for view in [titleLabel, modelLabel, closeButton, selectionLabel] {
             view.translatesAutoresizingMaskIntoConstraints = false
             header.addSubview(view)
         }
@@ -169,12 +185,17 @@ final class FollowUpPanel: NSObject {
             titleLabel.leadingAnchor.constraint(equalTo: header.leadingAnchor),
             titleLabel.centerYAnchor.constraint(equalTo: closeButton.centerYAnchor),
             titleLabel.trailingAnchor.constraint(
-                lessThanOrEqualTo: closeButton.leadingAnchor, constant: -8
+                lessThanOrEqualTo: modelLabel.leadingAnchor, constant: -8
             ),
-            subtitleLabel.leadingAnchor.constraint(equalTo: header.leadingAnchor),
-            subtitleLabel.trailingAnchor.constraint(equalTo: header.trailingAnchor),
-            subtitleLabel.topAnchor.constraint(equalTo: closeButton.bottomAnchor, constant: 2),
-            subtitleLabel.bottomAnchor.constraint(equalTo: header.bottomAnchor),
+            modelLabel.centerYAnchor.constraint(equalTo: closeButton.centerYAnchor),
+            modelLabel.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -8),
+            modelLabel.leadingAnchor.constraint(
+                greaterThanOrEqualTo: titleLabel.trailingAnchor, constant: 8
+            ),
+            selectionLabel.leadingAnchor.constraint(equalTo: header.leadingAnchor),
+            selectionLabel.trailingAnchor.constraint(equalTo: header.trailingAnchor),
+            selectionLabel.topAnchor.constraint(equalTo: closeButton.bottomAnchor, constant: 4),
+            selectionLabel.bottomAnchor.constraint(equalTo: header.bottomAnchor),
         ])
 
         inputBox.textView.delegate = self
@@ -194,21 +215,61 @@ final class FollowUpPanel: NSObject {
         sendButton.target = self
         sendButton.action = #selector(sendFromButton)
         sendButton.toolTip = "⏎ 发送，⇧⏎ 换行"
-        let footer = NSStackView(views: [NonDraggableSpacer(), sendButton])
-        footer.orientation = .horizontal
-        footer.alignment = .centerY
-        footer.views[0].setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let sendRow = NSStackView(views: [NonDraggableSpacer(), sendButton])
+        sendRow.orientation = .horizontal
+        sendRow.alignment = .centerY
+        sendRow.views[0].setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        // 自上而下：标题 → 对话记录 → 状态 → 快捷词 → 输入框 → 发送
-        for view in [header, transcript, statusLabel, chipFlow, inputBox, footer] {
-            stack.addArrangedSubview(view)
+        // 三个分区自上而下：标题栏 → 对话区 → 输入区。分区底色 / 圆角 / 分隔线各不相同，
+        // 面板的层次靠分区而不是靠统一的材质底色。
+        let inset = FollowUpPanelMetrics.inset
+        let headerSection = PanelSectionView(
+            fill: Self.bandFill,
+            cornerRadius: CTKRadius.card,
+            // AppKit 图层坐标 y 轴朝上：贴面板顶边的两个角是 maxY。
+            // 用 layer* 前缀的旧名：macOS 27 SDK 才有不带前缀的简写，CI 的 macOS 15 SDK 只认旧名
+            maskedCorners: [.layerMinXMaxYCorner, .layerMaxXMaxYCorner],
+            separator: .bottom,
+            insets: NSEdgeInsets(top: 14, left: inset, bottom: 10, right: inset)
+        )
+        headerSection.addRow(header)
+
+        // 对话区套一层卡片：白底 + 描边 + 圆角，和上下两条色带拉开层次
+        let transcriptCard = PanelSectionView(
+            fill: NSColor.controlBackgroundColor,
+            border: NSColor.separatorColor,
+            cornerRadius: CTKRadius.control,
+            insets: NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
+        )
+        transcriptCard.addRow(transcript)
+        let contentSection = PanelSectionView(
+            fill: .clear,
+            insets: NSEdgeInsets(top: 10, left: inset, bottom: 10, right: inset)
+        )
+        contentSection.addRow(transcriptCard)
+
+        let footerSection = PanelSectionView(
+            fill: Self.bandFill,
+            cornerRadius: CTKRadius.card,
+            maskedCorners: [.layerMinXMinYCorner, .layerMaxXMinYCorner],
+            separator: .top,
+            insets: NSEdgeInsets(top: 10, left: inset, bottom: 14, right: inset)
+        )
+        // 输入区自上而下：状态 → 快捷词 → 输入框 → 发送
+        for view in [statusLabel, chipFlow, inputBox, sendRow] {
+            footerSection.addRow(view)
         }
-        // 分层间距：头部→对话区→输入区逐级收紧
-        stack.setCustomSpacing(10, after: header)
-        stack.setCustomSpacing(8, after: transcript)
-        stack.setCustomSpacing(8, after: statusLabel)
-        stack.setCustomSpacing(6, after: chipFlow)
-        stack.setCustomSpacing(8, after: inputBox)
+        footerSection.stack.setCustomSpacing(6, after: statusLabel)
+        footerSection.stack.setCustomSpacing(6, after: chipFlow)
+        footerSection.stack.setCustomSpacing(8, after: inputBox)
+
+        for section in [headerSection, contentSection, footerSection] {
+            stack.addArrangedSubview(section)
+            NSLayoutConstraint.activate([
+                section.leadingAnchor.constraint(equalTo: stack.leadingAnchor),
+                section.trailingAnchor.constraint(equalTo: stack.trailingAnchor),
+            ])
+        }
 
         root.addSubview(backdrop)
         root.addSubview(stack)
@@ -218,12 +279,8 @@ final class FollowUpPanel: NSObject {
             backdrop.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             backdrop.topAnchor.constraint(equalTo: root.topAnchor),
             backdrop.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            stack.leadingAnchor.constraint(
-                equalTo: root.leadingAnchor, constant: FollowUpPanelMetrics.inset
-            ),
-            stack.trailingAnchor.constraint(
-                equalTo: root.trailingAnchor, constant: -FollowUpPanelMetrics.inset
-            ),
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             stack.topAnchor.constraint(
                 equalTo: root.topAnchor, constant: FollowUpPanelMetrics.topInset
             ),
@@ -239,12 +296,13 @@ final class FollowUpPanel: NSObject {
         closeRequest()
         self.input = input
         let inputTextView = inputBox.textView
-        inputTextView.string = ""
-        // 清空后要重绘一次，占位文字才会回来（直接改 string 不触发 didChangeText）
-        inputTextView.needsDisplay = true
+        inputBox.setText("")
         // 上一轮的问题不该出现在撤销栈里（⌘Z 会填回已发送的内容）
         inputTextView.undoManager?.removeAllActions()
-        subtitleLabel.stringValue = input.modelName
+        modelLabel.stringValue = input.modelName
+        modelLabel.toolTip = input.modelName
+        selectionLabel.stringValue = FollowUpSelectionPreview.headline(input.selectedText)
+        selectionLabel.toolTip = FollowUpSelectionPreview.tooltip(input.selectedText)
         rebuildChips(input.shortcuts)
         // 新一次查询：上一段对话与它的素材一起作废，从空对话重新开始
         history.removeAll()
@@ -345,8 +403,7 @@ final class FollowUpPanel: NSObject {
         guard let id = sender.identifier?.rawValue, let uuid = UUID(uuidString: id),
               let shortcut = input?.shortcuts.first(where: { $0.id == uuid }) else { return }
         let inputTextView = inputBox.textView
-        inputTextView.string = shortcut.prompt
-        inputTextView.needsDisplay = true
+        inputBox.setText(shortcut.prompt)
         updateSendButton()
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(inputTextView)
@@ -444,8 +501,7 @@ final class FollowUpPanel: NSObject {
     /// 发送后清空输入区（问题已经以气泡形式留在对话里；失败可从气泡原文重发）
     private func clearInput() {
         let textView = inputBox.textView
-        textView.string = ""
-        textView.needsDisplay = true
+        inputBox.setText("")
         textView.undoManager?.removeAllActions()
         updateSendButton()
     }
@@ -534,18 +590,42 @@ final class FollowUpPanel: NSObject {
 enum FollowUpPanelMetrics {
     /// 面板宽度
     static let width: CGFloat = 460
-    /// 内容区左右留白
+    /// 内容区左右留白（各分区自带的内边距与回答区排版宽度都取它）
     static let inset: CGFloat = 18
-    /// 内容区顶部留白（resizePanel 求总高时与约束保持同值）
-    static let topInset: CGFloat = 16
-    /// 内容区底部留白
-    static let bottomInset: CGFloat = 16
+    /// 主栈顶部留白：三个分区自带上内边距，主栈直接贴面板边缘（resizePanel 求总高时与约束保持同值）
+    static let topInset: CGFloat = 0
+    /// 主栈底部留白：同上，由输入区分区自带
+    static let bottomInset: CGFloat = 0
     /// 输入区固定高度：约三行，超出在框内滚动
     static let inputHeight: CGFloat = 72
     /// 对话记录区高度：固定高度 + 内部滚动，问答再长也不会把窗口顶出屏幕
     static let transcriptHeight: CGFloat = 300
     /// 正文可用宽度（输入区与对话区都按它排版 / 测高）
     static var contentWidth: CGFloat { width - inset * 2 }
+}
+
+/// 头部「选中的内容」单行摘要（纯函数，单测覆盖）。
+///
+/// 面板宽度固定，选中文本再长也只占一行：换行 / 制表 / 连续空白折叠成单个空格后交给 label 截断，
+/// 完整内容放进 tooltip，头部高度与面板尺寸都不随选区长度变化。
+enum FollowUpSelectionPreview {
+    /// 头部展示文案：用「」表明这是选中的内容
+    static func headline(_ selectedText: String) -> String {
+        let text = collapsed(selectedText)
+        return text.isEmpty ? "（未选中内容）" : "「\(text)」"
+    }
+
+    /// 悬停提示：完整内容（超长截到 600 字，避免 tooltip 自身过长）
+    static func tooltip(_ selectedText: String) -> String {
+        let text = collapsed(selectedText)
+        guard text.count > 600 else { return text }
+        return String(text.prefix(600)) + "…"
+    }
+
+    private static func collapsed(_ text: String) -> String {
+        text.split(whereSeparator: { $0.isWhitespace || $0.isNewline })
+            .joined(separator: " ")
+    }
 }
 
 /// 快捷词换行布局（纯函数，单测覆盖）：按容器宽度逐行摆放，返回每个 chip 的 frame 与总高度。

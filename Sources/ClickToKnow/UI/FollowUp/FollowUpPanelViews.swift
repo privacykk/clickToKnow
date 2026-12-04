@@ -65,6 +65,108 @@ private extension NSColor {
     }
 }
 
+/// 面板分区表面：自绘底色 / 描边 / 指定圆角 / 单边分隔线，内部带一个纵向内容栈。
+///
+/// 追问面板原先整块都是同一种 popover 材质，标题栏、对话区、输入区三段分不开
+/// （实机截图：色块全一样，看不出层次）。这里把每一段做成有自己底色的分区：
+/// 贴面板边缘的分区只圆贴边的那两个角（与面板外框同半径），段与段之间用 1pt 分隔线切开，
+/// 对话区再单独套一层卡片底色。分区自带宽高内边距，所以主栈可以贴满面板宽度。
+final class PanelSectionView: NSView {
+    /// 分隔线贴哪条边（标题栏在底边、输入区在顶边，避免相邻两段各画一条叠成 2pt）
+    enum Separator {
+        case none
+        case top
+        case bottom
+    }
+
+    /// 分区内部的内容栈（纵向）：行与行之间的空白同样可以拖动窗口
+    let stack = DraggableStackView()
+
+    private let fillColor: NSColor
+    private let borderColor: NSColor?
+    private let separator: Separator
+    private var separatorLine: NSView?
+
+    init(
+        fill: NSColor,
+        border: NSColor? = nil,
+        cornerRadius: CGFloat = 0,
+        maskedCorners: CACornerMask = [],
+        separator: Separator = .none,
+        insets: NSEdgeInsets
+    ) {
+        fillColor = fill
+        borderColor = border
+        self.separator = separator
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = cornerRadius
+        layer?.maskedCorners = maskedCorners
+        layer?.borderWidth = border == nil ? 0 : 0.5
+
+        stack.orientation = .vertical
+        stack.alignment = .width
+        stack.spacing = 8
+        stack.detachesHiddenViews = true
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: insets.left),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -insets.right),
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: insets.top),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -insets.bottom),
+        ])
+
+        if separator != .none {
+            let line = NSView()
+            line.translatesAutoresizingMaskIntoConstraints = false
+            line.wantsLayer = true
+            addSubview(line)
+            let edge = separator == .top ? line.topAnchor : line.bottomAnchor
+            NSLayoutConstraint.activate([
+                line.leadingAnchor.constraint(equalTo: leadingAnchor),
+                line.trailingAnchor.constraint(equalTo: trailingAnchor),
+                edge.constraint(equalTo: separator == .top ? topAnchor : bottomAnchor),
+                line.heightAnchor.constraint(equalToConstant: 1),
+            ])
+            separatorLine = line
+        }
+        applyAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    /// 往分区里加一行。
+    ///
+    /// 行的宽度用**显式必需约束**钉满内容栈：只靠 `NSStackView.alignment = .width` 时，
+    /// 多个「自身没有固有宽度」的行（输入框、快捷词容器、按钮行）组合在一起会被求解器放弃拉伸，
+    /// 整个分区塌成内容的最小宽度（实机探针：输入区塌到 103pt，输入框只剩 67pt）。
+    func addRow(_ view: NSView) {
+        stack.addArrangedSubview(view)
+        NSLayoutConstraint.activate([
+            view.leadingAnchor.constraint(equalTo: stack.leadingAnchor),
+            view.trailingAnchor.constraint(equalTo: stack.trailingAnchor),
+        ])
+    }
+
+    /// 分区底色也是拖动把手：按住标题栏 / 输入区的空白处能拖走面板
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    private func applyAppearance() {
+        layer?.backgroundColor = fillColor.resolvedCGColor(for: effectiveAppearance)
+        layer?.borderColor = borderColor?.resolvedCGColor(for: effectiveAppearance)
+        separatorLine?.layer?.backgroundColor = NSColor.separatorColor
+            .resolvedCGColor(for: effectiveAppearance)
+    }
+}
+
 /// 把「我拿到了 / 失去了键盘焦点」转成闭包回调，供外层容器切换描边。
 ///
 /// 容器自己无法可靠判断焦点（`window.firstResponder` 在面板重开、窗口失活时并不同步），
@@ -74,6 +176,8 @@ private extension NSColor {
 /// NSTextView 没有等价属性，只能在空文本时自绘一层，位置与 `textContainerInset` 对齐。
 final class FocusReportingTextView: NSTextView {
     var onFocusChange: ((Bool) -> Void)?
+    /// 文本变化后的回调：容器借此把排版宽度 / 高度重新钉回自身尺寸
+    var onTextChanged: (() -> Void)?
     /// 空文本时绘制的占位文案（命名避开 NSTextView 自身的 `placeholder` 符号）
     var placeholderText: String? {
         didSet { needsDisplay = true }
@@ -95,6 +199,7 @@ final class FocusReportingTextView: NSTextView {
         super.didChangeText()
         // 输入清空后要被重绘一次，占位文字才会重新出现
         needsDisplay = true
+        onTextChanged?()
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -122,6 +227,11 @@ final class FocusReportingTextView: NSTextView {
 /// 为什么不用 NSTextField：`roundedBezel` 是为单行设计的，一拉高就画成左右大圆角的拉伸胶囊、
 /// 右下带硬阴影，并沿用系统粗焦点环；关掉焦点环后连聚焦反馈也没有了。
 /// 这里用容器 layer 自绘描边（聚焦时换强调色），内边距交给 `textContainerInset`。
+///
+/// 换行宽度由本容器独占：`autoresizingMask` 与 `widthTracksTextView` 全部关掉，
+/// 文本视图宽度与文本容器宽度都在 `syncTextGeometry()` 里按 `bounds` 回填。
+/// 交给 AppKit 联动时，一旦文本视图被撑宽（autoresizing 按 margin 记账，父视图宽度变化会把
+/// 文档视图一起放大），排版宽度就停在错误值上：整行不换行、文字在输入框右边缘被裁掉。
 final class InputBox: NSView {
     /// 输入正文（面板读它取问题、写它填快捷词）
     let textView = FocusReportingTextView()
@@ -148,19 +258,25 @@ final class InputBox: NSView {
         textView.textContainer?.lineFragmentPadding = 0
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
-        textView.autoresizingMask = [.width]
-        textView.textContainer?.widthTracksTextView = true
-        textView.textContainer?.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
+        // 宽度只认 bounds：这两项交给 AppKit 就会按父视图的宽度变化记账，把文档视图撑宽
+        textView.autoresizingMask = []
+        textView.textContainer?.widthTracksTextView = false
+        textView.textContainer?.containerSize = NSSize(
+            width: max(width - textView.textContainerInset.width * 2, 1),
+            height: .greatestFiniteMagnitude
+        )
         textView.focusRingType = .none
         textView.isContinuousSpellCheckingEnabled = true
         textView.allowsUndo = true
         textView.placeholderText = "输入要追问的问题…"
         textView.setAccessibilityLabel("提问内容")
         textView.onFocusChange = { [weak self] _ in self?.applyAppearance() }
+        textView.onTextChanged = { [weak self] in self?.syncTextGeometry(keepCaretVisible: true) }
 
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
         // 叠加式滚动条：出现时不挤占正文宽度，避免换行位置在滚动条出现前后跳动
         scrollView.scrollerStyle = .overlay
@@ -185,6 +301,57 @@ final class InputBox: NSView {
     override func mouseDown(with event: NSEvent) {
         // 点在描边与文字之间的内边距上也要能把光标放进输入框
         window?.makeFirstResponder(textView)
+    }
+
+    override func layout() {
+        super.layout()
+        syncTextGeometry(keepCaretVisible: false)
+    }
+
+    /// 把排版宽度钉回容器自身宽度，文本视图高度跟随内容（超出部分在框内滚动）。
+    /// 宽度被动过就整段排版失效重算，否则旧行宽的折行结果还留在屏幕上。
+    func syncTextGeometry(keepCaretVisible: Bool) {
+        let width = bounds.width
+        guard width > 0, let container = textView.textContainer,
+              let manager = textView.layoutManager else { return }
+        let inset = textView.textContainerInset
+        let containerWidth = max(width - inset.width * 2, 1)
+        var widthChanged = false
+
+        if abs(textView.frame.width - width) > 0.5 {
+            textView.setFrameSize(NSSize(width: width, height: textView.frame.height))
+            widthChanged = true
+        }
+        if abs(container.containerSize.width - containerWidth) > 0.5 {
+            container.containerSize = NSSize(width: containerWidth, height: .greatestFiniteMagnitude)
+            widthChanged = true
+        }
+        if widthChanged, let storage = textView.textStorage, storage.length > 0 {
+            manager.invalidateLayout(
+                forCharacterRange: NSRange(location: 0, length: storage.length),
+                actualCharacterRange: nil
+            )
+        }
+
+        manager.ensureLayout(for: container)
+        let used = manager.usedRect(for: container)
+        let height = max(ceil(used.height) + inset.height * 2, bounds.height)
+        if abs(textView.frame.height - height) > 0.5 {
+            textView.setFrameSize(NSSize(width: textView.frame.width, height: height))
+        }
+        if widthChanged || keepCaretVisible {
+            // 宽度被拉回后插入点可能落到可视区外，重新滚进来
+            textView.scrollRangeToVisible(textView.selectedRange())
+        }
+    }
+
+    /// 程序化写入文本（打开时清空 / 点快捷词填充 / 发送后清空）。
+    /// 直接改 `string` 不触发 `didChangeText`，排版几何不会自己回填，这里补一次同步
+    func setText(_ text: String) {
+        textView.string = text
+        // 占位文字要重绘一次才回来（直接改 string 不触发重绘）
+        textView.needsDisplay = true
+        syncTextGeometry(keepCaretVisible: true)
     }
 
     /// 填充用 `controlBackgroundColor`：亮色下是一块干净的白底输入区，
