@@ -14,6 +14,8 @@ struct HotKeyTabView: View {
     @State private var errorMessage: String?
     /// 修改成功的提示文案
     @State private var successMessage: String?
+    /// 是否在程序坞中显示应用图标（写入后由 AppDelegate 实时切换激活策略）
+    @State private var showsDockIcon = AppConfig.shared.showsDockIcon
 
     var body: some View {
         Form {
@@ -107,6 +109,19 @@ struct HotKeyTabView: View {
                 .disabled(statusModel.hotKeyBinding == CarbonKeyTranslator.defaultBinding && pendingBinding == nil)
 
                 Text("若组合被系统或其他应用占用，应用会失败并自动保留原绑定，不会把热键改没。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section("程序坞图标") {
+                Toggle("在程序坞中显示应用图标", isOn: $showsDockIcon)
+                    .onChange(of: showsDockIcon) { AppConfig.shared.showsDockIcon = $0 }
+                Text("关闭后应用不再占用程序坞与 ⌘Tab，菜单栏图标是唯一入口：设置、历史记录与退出都在那里。切换立即生效，无需重启。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("开启时点击程序坞图标可直接唤起设置窗口。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

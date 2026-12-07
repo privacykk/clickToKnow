@@ -13,6 +13,10 @@ final class AppConfig {
     static let llmConfigChangedNotification = Notification.Name("ctkLLMConfigChanged")
     static let privacyChangedNotification = Notification.Name("ctkPrivacyChanged")
 
+    /// 程序坞图标显隐变更后广播；AppDelegate 监听以实时切换激活策略（.regular ↔ .accessory）。
+    /// 单独一条通知而不是复用 llmConfigChanged：切策略不能清查询缓存、不能关掉正在展示的弹窗。
+    static let dockIconVisibilityChangedNotification = Notification.Name("ctkDockIconVisibilityChanged")
+
     private let defaults: UserDefaults
     /// 密钥存储（生产 = 钥匙串）；单测注入可失败实现以覆盖回退与隔离路径
     private let secrets: any SecretStoring
@@ -60,6 +64,7 @@ final class AppConfig {
         static let contextCharacterLimit = "contextCharacterLimit"
         static let historyRetentionLimit = "historyRetentionLimit"
         static let reusesQueryHistory = "reusesQueryHistory"
+        static let showsDockIcon = "showsDockIcon"
     }
 
     /// 单配置时代遗留的钥匙串 account（无 owner 归属时的历史存储位）
@@ -669,6 +674,22 @@ final class AppConfig {
             guard result.count < followUpShortcutsLimit else { break }
         }
         return result
+    }
+
+    // MARK: - 界面入口（程序坞图标）
+
+    /// 是否在程序坞中显示应用图标（默认显示，升级用户行为不变）。
+    /// 关闭后激活策略切到 `.accessory`：程序坞与 ⌘Tab 里都不再有本应用，
+    /// 菜单栏图标是唯一入口（设置 / 历史记录 / 退出都还在那里）。
+    /// 纯 UI 开关：不改变释义内容、不进缓存键，因此刻意不发 llmConfigChangedNotification——
+    /// 那会让 AppDelegate 清空缓存并关掉正在展示的弹窗；只发专用广播供 AppDelegate 切策略。
+    var showsDockIcon: Bool {
+        get { defaults.object(forKey: Key.showsDockIcon) as? Bool ?? true }
+        set {
+            guard newValue != showsDockIcon else { return }
+            defaults.set(newValue, forKey: Key.showsDockIcon)
+            NotificationCenter.default.post(name: Self.dockIconVisibilityChangedNotification, object: self)
+        }
     }
 
     // MARK: - 隐私与历史

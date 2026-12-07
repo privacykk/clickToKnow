@@ -14,7 +14,7 @@ ClickToKnow 是 macOS 菜单栏划词释义应用：全局快捷键取词（AX �
 
 ```bash
 swift build          # 构建（必须完整 Xcode 工具链，见下）
-swift test           # 全量单测（当前 401 项，含 1 项默认跳过的性能基准）
+swift test           # 全量单测（当前 413 项，含 1 项默认跳过的性能基准）
 ./Scripts/package.sh # 本机打包统一入口，产出 dist/ClickToKnow.app + dmg/zip
 ```
 
@@ -68,7 +68,7 @@ docs/                     本地优化清单与方案（已 gitignore，不入�
 - 删除词条必须**级联删除其追问**（`HistoryStore.remove(id:)`），`HistoryListing.visible` 的逐条口径只用于导出与计数，两者不能混用。
 
 ### 配置与状态
-- `AppConfig` 任何写配置的入口（setter / 密钥读写 / profile 增删）都必须发 `llmConfigChangedNotification`：AppDelegate 据此清内存缓存，AppStatusModel 据此刷新。漏发 = 跨页状态过期 + 旧缓存串味。**唯一例外**是不改变释义内容、也不进缓存键的纯 UI 开关（`showsFollowUpPrompt` / `followUpShortcuts`）：它们刻意不广播，否则 AppDelegate 会清缓存并关掉正在展示的弹窗。
+- `AppConfig` 任何写配置的入口（setter / 密钥读写 / profile 增删）都必须发 `llmConfigChangedNotification`：AppDelegate 据此清内存缓存，AppStatusModel 据此刷新。漏发 = 跨页状态过期 + 旧缓存串味。**唯一例外**是不改变释义内容、也不进缓存键的纯 UI 开关（`showsFollowUpPrompt` / `followUpShortcuts` / `pinsFollowUpPanel`）：它们刻意不广播，否则 AppDelegate 会清缓存并关掉正在展示的弹窗。`showsDockIcon`（程序坞图标显隐）同属这类纯 UI 开关，但额外发一条**专用**广播 `dockIconVisibilityChangedNotification`，AppDelegate 只据此切激活策略（`.regular` ↔ `.accessory`），不碰查询会话与缓存。
 - LLM 可用性判定唯一口径是 `AppConfig.LLMStatus` 三态（notConfigured / missingKey / ready），任何页面不得自行用布尔值重新推断。
 - 密钥读取优先级：环境变量 → 本次运行 → 按 profile 的钥匙串条目 → 已归属的遗留明文。密钥按 profile 隔离写入（`setAPIKey(_:for:)`）。
 

@@ -22,6 +22,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var privacyObserver: NSObjectProtocol?
     /// 历史记录删除 / 清空 / 裁剪监听（淘汰对应内存缓存，关闭正在展示的历史复用结果）
     private var historyRemovalObserver: NSObjectProtocol?
+    /// 程序坞图标显隐监听（切换激活策略，不碰查询会话与弹窗）
+    private var dockIconObserver: NSObjectProtocol?
     /// 本次运行是否已自动修复过失效的辅助功能授权：只做一次，后续交给状态页 / 菜单栏手动触发
     private var didAutoRepairAccessibility = false
     /// 当前弹窗内容来自哪条历史记录（该记录被删除时要立刻关闭，不能继续展示已删除的释义）
@@ -37,7 +39,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 进程内查询缓存：同一词条重复查询直接命中，零延迟零费用
     private let cache = InterpretationCache()
 
-    /// regular 策略下必须有主菜单，否则设置页输入框的 ⌘C/⌘V/⌘A 等标准编辑快捷键无处分发
+    /// regular 策略下必须有主菜单，否则设置页输入框的 ⌘C/⌘V/⌘A 等标准编辑快捷键无处分发。
+    /// 切到 .accessory（隐藏程序坞图标）后主菜单照样保留，不在此处区分策略。
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = MainMenuBuilder.make()
     }
@@ -56,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         observeHotKeyChanges()
         observeLLMConfigChanges()
         observeHistoryRemovals()
+        observeDockIconChanges()
         // 启动即展示主界面：用户打开应用立刻看到配置与状态，而不是只有一枚菜单栏图标
         statusBarController?.openSettings()
         Log.app.info("LLM 配置：\(AppConfig.shared.llmStatus == .ready ? "已就绪" : "未配置（回落到系统词典）")")
@@ -67,11 +71,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
         if let privacyObserver { NotificationCenter.default.removeObserver(privacyObserver) }
         if let historyRemovalObserver { NotificationCenter.default.removeObserver(historyRemovalObserver) }
+        if let dockIconObserver { NotificationCenter.default.removeObserver(dockIconObserver) }
         HistoryStore.shared.flush()
     }
 
     /// 点击 Dock 图标 / Finder 重复启动时，若设置窗口不可见则重新打开。
     /// 不能只看 hasVisibleWindows：划词结果 NSPanel 也是窗口，展示期间会挡住 Dock 唤起。
+    /// 隐藏程序坞图标（.accessory）后这条路径不再由 Dock 触发，菜单栏图标是入口。
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if statusBarController?.isSettingsWindowVisible != true {
             statusBarController?.openSettings()
@@ -169,6 +175,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.statusModel.refresh()
             }
         }
+    }
+
+    /// 程序坞图标显隐（AppConfig 专用广播）：只切换激活策略。
+    /// .regular 显示图标并支持点击唤起；.accessory 只留菜单栏图标，程序坞与 ⌘Tab 都不再有本应用。
+    /// 刻意不联动查询会话与缓存：它不改变任何释义内容，切策略不该打断正在展示的弹窗。
+    private func observeDockIconChanges() {
+        dockIconObserver = NotificationCenter.default.addObserver(
+            forName: AppConfig.dockIconVisibilityChangedNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.applyDockIconVisibility()
+            }
+        }
+    }
+
+    /// 按当前配置应用激活策略（启动时已在入口按同一配置设好，这里只负责运行期切换）
+    private func applyDockIconVisibility() {
+        let shows = AppConfig.shared.showsDockIcon
+        NSApp.setActivationPolicy(shows ? .regular : .accessory)
+        Log.app.info("程序坞图标：\(shows ? "显示" : "隐藏（仅菜单栏图标）")")
     }
 
     /// 历史记录被删除 / 清空 / 自动裁剪：淘汰对应内存缓存；若弹窗正展示那条历史，立即关闭。
