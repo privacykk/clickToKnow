@@ -65,6 +65,8 @@ final class AppConfig {
         static let historyRetentionLimit = "historyRetentionLimit"
         static let reusesQueryHistory = "reusesQueryHistory"
         static let showsDockIcon = "showsDockIcon"
+        static let selectionPopupEnabled = "selectionPopupEnabled"
+        static let selectionPopupMinLength = "selectionPopupMinLength"
     }
 
     /// 单配置时代遗留的钥匙串 account（无 owner 归属时的历史存储位）
@@ -690,6 +692,50 @@ final class AppConfig {
             defaults.set(newValue, forKey: Key.showsDockIcon)
             NotificationCenter.default.post(name: Self.dockIconVisibilityChangedNotification, object: self)
         }
+    }
+
+    // MARK: - 划词弹窗
+
+    /// 划词弹窗开关变更后广播；AppDelegate 监听以「开 = 装鼠标监听，关 = 拆监听并收起已展示的划词弹窗」。
+    /// 刻意用专用通知而不复用 `llmConfigChangedNotification`：开关只新增一条触发入口，
+    /// 不改变任何释义内容、不进缓存键，若发 llmConfigChanged 会清空查询缓存并关掉正在展示的结果弹窗。
+    static let selectionPopupSettingsChangedNotification = Notification.Name("ctkSelectionPopupSettingsChanged")
+
+    /// 是否启用划词弹窗（默认关闭：升级用户行为与升级前完全一致，不注册任何鼠标监听、零触发）
+    var selectionPopupEnabled: Bool {
+        get { defaults.object(forKey: Key.selectionPopupEnabled) as? Bool ?? false }
+        set {
+            guard newValue != selectionPopupEnabled else { return }
+            defaults.set(newValue, forKey: Key.selectionPopupEnabled)
+            NotificationCenter.default.post(name: Self.selectionPopupSettingsChangedNotification, object: self)
+        }
+    }
+
+    /// 触发划词弹窗所需的最少字符数（按 grapheme 计，去首尾空白后比较）
+    static let defaultSelectionPopupMinLength = 2
+    /// 可配置范围：1…20。不给 0——空选区本来就读不到文本，不靠「最小字数 = 0」来表达
+    static let selectionPopupMinLengthRange = 1...20
+
+    /// 「最小字数」设置（默认 2）。
+    /// 与开关不同，setter 刻意不广播：触发器在每次判定时实时读取（参照 `pinsFollowUpPanel` 模式），
+    /// 拖滑杆的每个中间值都广播只会带来无意义的通知风暴，也不会改变任何已展示内容。
+    var selectionPopupMinLength: Int {
+        get {
+            guard let stored = defaults.object(forKey: Key.selectionPopupMinLength) as? Int else {
+                return Self.defaultSelectionPopupMinLength
+            }
+            return Self.clampedSelectionPopupMinLength(stored)
+        }
+        set {
+            let clamped = Self.clampedSelectionPopupMinLength(newValue)
+            guard clamped != selectionPopupMinLength else { return }
+            defaults.set(clamped, forKey: Key.selectionPopupMinLength)
+        }
+    }
+
+    /// 最小字数收敛（读侧兜底手改损坏值）：低于下限归 1，高于上限截断到 20
+    static func clampedSelectionPopupMinLength(_ value: Int) -> Int {
+        min(max(value, selectionPopupMinLengthRange.lowerBound), selectionPopupMinLengthRange.upperBound)
     }
 
     // MARK: - 隐私与历史
