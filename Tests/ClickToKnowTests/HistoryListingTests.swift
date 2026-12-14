@@ -159,6 +159,52 @@ final class HistoryListingTests: XCTestCase {
         XCTAssertTrue(listing.sections.isEmpty)
         XCTAssertTrue(listing.entriesByID.isEmpty)
     }
+    // MARK: - 长文本词条的详情标题
+
+    /// 普通词条 / 80 字以内的单行标题仍按原样当标题；空标题不按长文本处理
+    func test_shortAndBoundaryTitlesAreNotLongText() {
+        XCTAssertFalse(HistoryListing.Thread.isLongTitle("helm"))
+        XCTAssertFalse(
+            HistoryListing.Thread.isLongTitle(String(repeating: "字", count: 80)),
+            "阈值是「超过 80 字」，80 字仍可当标题"
+        )
+        XCTAssertFalse(HistoryListing.Thread.isLongTitle("   "))
+        XCTAssertEqual(HistoryListing.Thread.compactTitle("helm"), "helm")
+        XCTAssertEqual(HistoryListing.Thread.compactTitle(""), "")
+    }
+
+    /// 单行超过阈值：压缩空白后截断到 80 字 + 省略号（预览标题不能再次撑满标题区）
+    func test_longSingleLineTitleIsCompacted() {
+        let long = "iframe first: " + String(repeating: "embed dar ", count: 12)
+        XCTAssertTrue(HistoryListing.Thread.isLongTitle(long))
+
+        let compact = HistoryListing.Thread.compactTitle(long)
+        XCTAssertEqual(compact.count, HistoryListing.Thread.longTitleThreshold + 1, "80 字 + 省略号")
+        XCTAssertTrue(compact.hasSuffix("…"))
+        XCTAssertFalse(compact.contains("  "), "连续空白应压成单空格")
+    }
+
+    /// 含换行的段落即使很短也按长文本处理：标题只取第一段非空行
+    func test_multilineTitleUsesFirstNonEmptyLine() {
+        let title = "\n第一行内容\n第二行内容"
+        XCTAssertTrue(HistoryListing.Thread.isLongTitle(title))
+        XCTAssertEqual(HistoryListing.Thread.compactTitle(title), "第一行内容")
+    }
+
+    /// Thread 上的派生属性与静态规则一致：长文记录暴露 compactTitle 供详情页使用
+    func test_threadExposesCompactTitleForLongText() {
+        let longTerm = String(repeating: "长", count: 120)
+        let record: HistoryEntry = entry(longTerm)
+        let listing = HistoryListing(
+            entries: [record], filter: HistoryFilter(), favoritesOnly: false,
+            calendar: calendar, now: now
+        )
+        guard let thread = listing.threads.first else {
+            return XCTFail("应生成一个线程")
+        }
+        XCTAssertTrue(thread.hasLongTitle)
+        XCTAssertEqual(thread.compactTitle, String(repeating: "长", count: 80) + "…")
+    }
 }
 
 /// HistoryFilter 词条命中短路优化：语义必须与逐项 OR 完全一致
