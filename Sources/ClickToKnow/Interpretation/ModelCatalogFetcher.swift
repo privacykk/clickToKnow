@@ -31,6 +31,11 @@ struct ModelCatalogFetcher {
             request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         case .gemini:
             request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        case .bilibiliTranslate:
+            // 免费端点无需鉴权：空白密钥不发 Authorization（空 Bearer 会被网关判为无效凭证）
+            if !apiKey.isEmpty {
+                request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            }
         }
 
         let data: Data
@@ -54,7 +59,8 @@ struct ModelCatalogFetcher {
         switch apiProtocol {
         // Anthropic 的 baseURL 不带 /v1（与 Messages 的拼接口径一致），其余 baseURL 自带版本段
         case .anthropic: return URL(string: base + "/v1/models")!
-        case .openAICompatible, .openAIResponses, .gemini: return URL(string: base + "/models")!
+        case .openAICompatible, .openAIResponses, .gemini, .bilibiliTranslate:
+            return URL(string: base + "/models")!
         }
     }
 
@@ -62,7 +68,7 @@ struct ModelCatalogFetcher {
     private func parse(data: Data, apiProtocol: APIProtocol) throws -> [String] {
         let ids: [String]
         switch apiProtocol {
-        case .openAICompatible, .openAIResponses, .anthropic:
+        case .openAICompatible, .openAIResponses, .anthropic, .bilibiliTranslate:
             // OpenAI 与 Anthropic 同为 {"data":[{"id":...}]}
             let decoded = try decode(IDList.self, from: data)
             ids = decoded.data.map(\.id)

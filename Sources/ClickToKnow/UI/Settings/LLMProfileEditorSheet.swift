@@ -455,6 +455,7 @@ struct LLMProfileEditorSheet: View {
         case .openAIResponses: return "https://api.openai.com/v1"
         case .anthropic: return "https://api.anthropic.com"
         case .gemini: return "https://generativelanguage.googleapis.com/v1beta"
+        case .bilibiliTranslate: return "https://index-translate.bilibili.com/v1"
         }
     }
 
@@ -464,6 +465,7 @@ struct LLMProfileEditorSheet: View {
         case .openAIResponses: return "如 gpt-4o-mini"
         case .anthropic: return "如 claude-haiku-4-5 / claude-sonnet-4-5"
         case .gemini: return "如 gemini-2.5-flash"
+        case .bilibiliTranslate: return "如 Index-Translate-35B-A3B"
         }
     }
 
@@ -474,6 +476,8 @@ struct LLMProfileEditorSheet: View {
         case .openAIResponses: return "OpenAI Responses：OpenAI 新版接口"
         case .anthropic: return "Anthropic：Claude 系列"
         case .gemini: return "Gemini：Google 系列"
+        case .bilibiliTranslate:
+            return "B站翻译：哔哩哔哩免费翻译接口（index-translate），无需 API Key。仅擅长翻译，建议只用于「翻译模型」"
         }
     }
 
@@ -517,6 +521,13 @@ struct LLMProfileEditorSheet: View {
             default: return "\(stored) · 已保存到钥匙串，留空保持不变"
             }
         }
+        // 免密钥协议 / 预设（免费 B 站翻译、本地 Ollama）留空是正常状态，不该提示「会回落系统词典」
+        if apiProtocol.isTranslationOnly {
+            return "该供应商是免费翻译接口，无需 API Key，可留空"
+        }
+        if ProviderPresets.matching(baseURL: baseURL)?.apiKeyOptional == true {
+            return "该供应商无需 API Key（本地服务），可留空"
+        }
         return "尚未保存密钥；若该供应商必须鉴权，划词会回落 macOS 系统词典"
     }
 
@@ -530,7 +541,8 @@ struct LLMProfileEditorSheet: View {
               keySource != .environment,
               !baseURL.trimmingCharacters(in: .whitespaces).isEmpty,
               !model.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
-        return !(ProviderPresets.matching(baseURL: baseURL)?.apiKeyOptional ?? false)
+        // 免密钥既可能来自预设（Ollama），也可能来自协议本身（免费翻译接口，端点可被改成镜像）
+        return !(apiProtocol.isTranslationOnly || ProviderPresets.matching(baseURL: baseURL)?.apiKeyOptional == true)
     }
 
     // MARK: - 行为

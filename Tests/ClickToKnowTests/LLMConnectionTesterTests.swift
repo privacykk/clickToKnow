@@ -48,6 +48,8 @@ final class LLMConnectionTesterTests: XCTestCase {
                 return AnthropicProvider(config: config, session: session)
             case .gemini:
                 return GeminiProvider(config: config, session: session)
+            case .bilibiliTranslate:
+                return BilibiliTranslateProvider(config: config, session: session)
             }
         }
     }

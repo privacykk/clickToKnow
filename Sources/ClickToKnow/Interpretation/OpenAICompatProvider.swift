@@ -22,7 +22,9 @@ final class OpenAICompatProvider: StreamingInterpretationProvider, StreamingFoll
             user: config.explanationStyle.userPrompt(term: text, context: context),
             stream: false
         )
-        return Self.makeResult(term: text, raw: try await fetchContent(request))
+        return LLMProviderSupport.makeLLMResult(
+            term: text, raw: try await LLMProviderSupport.fetchChatContent(request, session: session)
+        )
     }
 
     /// 流式路径：SSE 逐行解析 `data: {...}`，每个增量回调累积正文给 UI 渲染。
@@ -37,7 +39,10 @@ final class OpenAICompatProvider: StreamingInterpretationProvider, StreamingFoll
             user: config.explanationStyle.userPrompt(term: text, context: context),
             stream: true
         )
-        return Self.makeResult(term: text, raw: try await streamContent(request, onDelta: onDelta))
+        return LLMProviderSupport.makeLLMResult(
+            term: text,
+            raw: try await LLMProviderSupport.streamChatContent(request, session: session, onDelta: onDelta)
+        )
     }
 
     func ask(
@@ -49,7 +54,9 @@ final class OpenAICompatProvider: StreamingInterpretationProvider, StreamingFoll
             history: history,
             stream: false
         )
-        return Self.makeResult(term: question, raw: try await fetchContent(request))
+        return LLMProviderSupport.makeLLMResult(
+            term: question, raw: try await LLMProviderSupport.fetchChatContent(request, session: session)
+        )
     }
 
     func askStreaming(
@@ -65,85 +72,10 @@ final class OpenAICompatProvider: StreamingInterpretationProvider, StreamingFoll
             history: history,
             stream: true
         )
-        return Self.makeResult(term: question, raw: try await streamContent(request, onDelta: onDelta))
-    }
-
-    /// 统一收尾：清洗并封装为释义结果（流式/非流式、释义/追问共用）
-    private static func makeResult(term: String, raw: String) -> Interpretation {
-        Interpretation(
-            term: term,
-            content: LLMProviderSupport.stripCodeFence(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-            source: .llm
+        return LLMProviderSupport.makeLLMResult(
+            term: question,
+            raw: try await LLMProviderSupport.streamChatContent(request, session: session, onDelta: onDelta)
         )
-    }
-
-    /// 非流式整包请求：发送 + 过错归类 + 解析出正文
-    private func fetchContent(_ request: URLRequest) async throws -> String {
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch let urlError as URLError {
-            throw LLMProviderSupport.networkError(urlError)
-        }
-
-        guard let http = response as? HTTPURLResponse else {
-            throw InterpretationError.badResponse
-        }
-        guard (200...299).contains(http.statusCode) else {
-            throw LLMProviderSupport.serverError(status: http.statusCode, data: data)
-        }
-
-        let decoded: ChatResponse
-        do {
-            decoded = try JSONDecoder().decode(ChatResponse.self, from: data)
-        } catch {
-            throw InterpretationError.badResponse
-        }
-        guard let raw = decoded.choices.first?.message.content, !raw.isEmpty else {
-            throw InterpretationError.badResponse
-        }
-        return raw
-    }
-
-    /// SSE 流式请求：返回累积正文（每个增量经 onDelta 回调一次）
-    private func streamContent(
-        _ request: URLRequest, onDelta: @escaping @MainActor (String) -> Void
-    ) async throws -> String {
-        let bytes: URLSession.AsyncBytes
-        let response: URLResponse
-        do {
-            (bytes, response) = try await session.bytes(for: request)
-        } catch let urlError as URLError {
-            throw LLMProviderSupport.networkError(urlError)
-        }
-
-        guard let http = response as? HTTPURLResponse else {
-            throw InterpretationError.badResponse
-        }
-        guard (200...299).contains(http.statusCode) else {
-            // 非 2xx 时收集错误响应体：状态码 + 片段是定位 401/404 的关键
-            var errorData = Data()
-            for try await byte in bytes { errorData.append(byte) }
-            throw LLMProviderSupport.serverError(status: http.statusCode, data: errorData)
-        }
-
-        var accumulated = ""
-        for try await line in bytes.lines {
-            try Task.checkCancellation()
-            guard line.hasPrefix("data:") else { continue }
-            let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-            if payload == "[DONE]" { break }
-            guard let jsonData = payload.data(using: .utf8),
-                  let chunk = try? JSONDecoder().decode(StreamChunk.self, from: jsonData),
-                  let piece = chunk.choices.first?.delta.content else { continue }
-            accumulated += piece
-            await onDelta(accumulated)
-        }
-        guard !accumulated.isEmpty else {
-            throw InterpretationError.badResponse
-        }
-        return accumulated
     }
 
     /// 构造 chat/completions 请求：Bearer 鉴权，system + 历史往来 + 当前 user 消息。
@@ -220,23 +152,5 @@ final class OpenAICompatProvider: StreamingInterpretationProvider, StreamingFoll
         let base = config.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard base.hasPrefix("http://") || base.hasPrefix("https://") else { return nil }
         return URL(string: base + "/chat/completions")
-    }
-
-    /// chat/completions 非流式响应模型
-    private struct ChatResponse: Decodable {
-        struct Choice: Decodable {
-            struct Message: Decodable { let content: String }
-            let message: Message
-        }
-        let choices: [Choice]
-    }
-
-    /// SSE 增量块：正文在 choices[].delta.content（首块可能是 role，content 为 nil）
-    private struct StreamChunk: Decodable {
-        struct Choice: Decodable {
-            struct Delta: Decodable { let content: String? }
-            let delta: Delta
-        }
-        let choices: [Choice]
     }
 }

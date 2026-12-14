@@ -47,6 +47,8 @@ final class AppConfig {
         static let apiProtocol = "apiProtocol" // 同上
         static let apiProfiles = "apiProfiles"
         static let activeProfileID = "activeProfileID"
+        static let usesSeparateTranslationModel = "usesSeparateTranslationModel"
+        static let translationProfileID = "translationProfileID"
         static let hotKeyKeyCode = "hotKeyKeyCode"
         static let hotKeyModifiers = "hotKeyModifiers"
         static let blacklistedBundleIDs = "blacklistedBundleIDs"
@@ -166,6 +168,8 @@ final class AppConfig {
             updated[index] = replacement
             apiProfiles = updated
             if activeProfileID == profile.id { activeProfileID = replacement.id }
+            // 换端点会生成新 id：若它正被选作翻译模型，选择必须跟着换到新 id
+            if translationProfileID == profile.id { translationProfileID = replacement.id }
             return .saved(replacement)
         }
         guard prepareAPIKey(key, for: profile, sessionOnly: sessionOnly) else { return .keyNotSaved }
@@ -193,6 +197,9 @@ final class AppConfig {
         if activeProfileID == id {
             activeProfileID = apiProfiles.first?.id
         }
+        // 被删配置若正被选作「翻译模型」，选择随之失效并回落释义模型，
+        // 否则 translationProfileID 会悬空，设置页显示一个不存在的选中项
+        if translationProfileID == id { translationProfileID = nil }
         return true
     }
 
@@ -327,7 +334,10 @@ final class AppConfig {
     /// LLM 是否可用的唯一判定口径就是这里的 `.ready`，不要再派生布尔别名。
     var llmStatus: LLMStatus {
         guard let profile = activeProfile else { return .notConfigured }
-        return Self.llmStatus(baseURL: profile.baseURL, apiKey: apiKey, model: profile.model)
+        return Self.llmStatus(
+            baseURL: profile.baseURL, apiKey: apiKey, model: profile.model,
+            apiProtocol: profile.apiProtocol
+        )
     }
 
     /// 指定配置的可用性：判定规则与生效配置完全一致，列表行据此展示「可用 / 缺少密钥」
@@ -335,16 +345,22 @@ final class AppConfig {
         Self.llmStatus(
             baseURL: profile.baseURL,
             apiKey: effectiveAPIKey(for: profile),
-            model: profile.model
+            model: profile.model,
+            apiProtocol: profile.apiProtocol
         )
     }
 
-    /// 纯函数版判定：先查端点/模型是否齐备，再看密钥（密钥可选预设放行空密钥）
-    static func llmStatus(baseURL: String, apiKey: String, model: String) -> LLMStatus {
+    /// 纯函数版判定：先查端点/模型是否齐备，再看密钥（密钥可选协议 / 预设放行空密钥）。
+    /// `apiProtocol` 可空以保持旧调用口径；传了翻译专用协议时不再依赖 baseURL 反查预设——
+    /// 用户把端点改成镜像/别名地址也仍然免密钥，不会被误判成「缺少密钥」。
+    static func llmStatus(
+        baseURL: String, apiKey: String, model: String, apiProtocol: APIProtocol? = nil
+    ) -> LLMStatus {
         let url = baseURL.trimmingCharacters(in: .whitespaces)
         let name = model.trimmingCharacters(in: .whitespaces)
         guard !url.isEmpty, !name.isEmpty else { return .notConfigured }
         if !apiKey.isEmpty { return .ready }
+        if apiProtocol?.isTranslationOnly == true { return .ready }
         return ProviderPresets.matching(baseURL: url)?.apiKeyOptional == true ? .ready : .missingKey
     }
 
@@ -412,7 +428,10 @@ final class AppConfig {
             return ProfileSnapshot.Row(
                 profile: profile,
                 isActive: profile.id == active?.id,
-                status: Self.llmStatus(baseURL: profile.baseURL, apiKey: key, model: profile.model),
+                status: Self.llmStatus(
+                    baseURL: profile.baseURL, apiKey: key, model: profile.model,
+                    apiProtocol: profile.apiProtocol
+                ),
                 keySource: credential.source,
                 keyMask: credential.key.isEmpty ? nil : Self.mask(credential.key),
                 hasStoredKey: !credential.key.isEmpty || fromEnvironment
@@ -425,7 +444,8 @@ final class AppConfig {
             activeProfile: active,
             rows: rows,
             llmStatus: Self.llmStatus(
-                baseURL: active?.baseURL ?? "", apiKey: activeKey, model: active?.model ?? ""
+                baseURL: active?.baseURL ?? "", apiKey: activeKey, model: active?.model ?? "",
+                apiProtocol: active?.apiProtocol
             ),
             keySource: fromEnvironment ? .environment : (activeCredential?.source ?? .none),
             maskedKey: activeKey.isEmpty ? nil : Self.mask(activeKey),
@@ -583,6 +603,58 @@ final class AppConfig {
             defaults.set(newValue, forKey: Key.streamsLLMResults)
             notifyLLMConfigChanged()
         }
+    }
+
+    // MARK: - 翻译模型（可与释义模型拆分）
+
+    /// 翻译是否使用独立模型（默认关闭：与释义共用生效配置，升级用户行为不变）。
+    /// 它决定翻译请求实际发往哪个端点 / 模型，会改变释义内容，因此写入即广播
+    /// `llmConfigChangedNotification`（AppDelegate 清缓存、收掉正在展示的旧结果），
+    /// 不适用纯 UI 开关的免广播通道。
+    var usesSeparateTranslationModel: Bool {
+        get { defaults.object(forKey: Key.usesSeparateTranslationModel) as? Bool ?? false }
+        set {
+            guard newValue != usesSeparateTranslationModel else { return }
+            defaults.set(newValue, forKey: Key.usesSeparateTranslationModel)
+            notifyLLMConfigChanged()
+        }
+    }
+
+    /// 独立翻译模型选中的配置 id；nil = 未选择（跟随释义模型）。
+    /// 与开关一样影响翻译请求的目标端点，写入即广播。
+    var translationProfileID: UUID? {
+        get { defaults.string(forKey: Key.translationProfileID).flatMap(UUID.init(uuidString:)) }
+        set {
+            guard newValue != translationProfileID else { return }
+            defaults.set(newValue?.uuidString, forKey: Key.translationProfileID)
+            notifyLLMConfigChanged()
+        }
+    }
+
+    /// 独立翻译配置：开关关闭、未选择或选中项已被删除时为 nil（调用方据此回落生效配置）。
+    /// 只有「开关打开 + 选中项仍存在」两个条件同时成立才算真正拆分，避免残留 id 改变行为。
+    var translationProfile: APIProfile? {
+        guard usesSeparateTranslationModel, let id = translationProfileID else { return nil }
+        return apiProfiles.first { $0.id == id }
+    }
+
+    /// 翻译实际使用的配置：独立翻译模型可用时用它，否则跟随生效配置
+    var effectiveTranslationProfile: APIProfile? { translationProfile ?? activeProfile }
+
+    /// 指定配置的翻译可用性（判定口径与 `llmStatus` 完全一致）
+    func translationLLMStatus(for profile: APIProfile) -> LLMStatus {
+        Self.llmStatus(
+            baseURL: profile.baseURL,
+            apiKey: effectiveAPIKey(for: profile),
+            model: profile.model,
+            apiProtocol: profile.apiProtocol
+        )
+    }
+
+    /// 当前翻译模型的可用性（「翻译模型」设置分区据此提示缺密钥 / 缺配置）
+    var translationLLMStatus: LLMStatus {
+        guard let profile = effectiveTranslationProfile else { return .notConfigured }
+        return translationLLMStatus(for: profile)
     }
 
     // MARK: - 对选中内容提问

@@ -4,8 +4,19 @@ import Foundation
 enum ProviderFactory {
     /// 取当前配置的快照（查询开始时调用一次）。此后本查询不再读 AppConfig，
     /// 避免响应返回时配置已变导致缓存键/历史归属与实际请求不一致。
-    static func snapshot(from config: AppConfig = .shared) -> QuerySnapshot {
-        let profile = config.activeProfile
+    ///
+    /// - Parameter style: 本次查询实际使用的释义模板（划词弹窗「翻译」传 `.translation`；nil = 用户配置值）。
+    ///   模板是「翻译」且开启了「翻译使用独立模型」时，端点 / 模型 / 协议 / 密钥改取独立翻译配置，
+    ///   其余字段（语言 / 自定义提示词 / 流式 / 上下文开关）仍沿用全局设置；
+    ///   缓存键与历史归属继续全部取自这一份快照，因此翻译与释义天然分键。
+    static func snapshot(
+        for style: ExplanationStyle? = nil, from config: AppConfig = .shared
+    ) -> QuerySnapshot {
+        let effectiveStyle = style ?? config.explanationStyle
+        // 独立翻译模型只在「本次查询确实是翻译」时参与：释义请求仍走生效配置，
+        // 不能因为用户配了翻译模型就让释义换了端点。未选 / 已删除时自动回落生效配置。
+        let profile = (effectiveStyle == .translation ? config.translationProfile : nil)
+            ?? config.activeProfile
         let localOnly = config.localDictionaryOnly
         return QuerySnapshot(
             profileID: profile?.id,
@@ -15,7 +26,7 @@ enum ProviderFactory {
             apiKey: localOnly ? "" : config.effectiveAPIKey(for: profile),
             localDictionaryOnly: localOnly,
             sendsContext: config.sendsQueryContext,
-            explanationStyle: config.explanationStyle,
+            explanationStyle: effectiveStyle,
             outputLanguage: config.outputLanguage,
             customPrompt: config.customPrompt,
             streamsResults: config.streamsLLMResults
@@ -49,6 +60,8 @@ enum ProviderFactory {
             return AnthropicProvider(config: endpoint)
         case .gemini:
             return GeminiProvider(config: endpoint)
+        case .bilibiliTranslate:
+            return BilibiliTranslateProvider(config: endpoint)
         }
     }
 

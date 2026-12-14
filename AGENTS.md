@@ -4,7 +4,7 @@
 
 ## 项目概览
 
-ClickToKnow 是 macOS 菜单栏划词释义应用：全局快捷键取词（AX 直读为主、模拟 ⌘C 兜底）→ 悬浮窗就地展示释义（系统词典兜底 / 四种 LLM 协议）→ 本地 SQLite 历史（生词本）。
+ClickToKnow 是 macOS 菜单栏划词释义应用：全局快捷键取词（AX 直读为主、模拟 ⌘C 兜底）→ 悬浮窗就地展示释义（系统词典兜底 / 五种 LLM 协议）→ 本地 SQLite 历史（生词本）。
 
 - 纯 SwiftPM 可执行目标，**无第三方依赖**：网络全部 URLSession 手写对接，哈希用 CryptoKit，历史库用系统 SQLite。
 - 最低支持 macOS 13；CI 跑在 macOS 15，最低版本需单独实机验证。
@@ -14,7 +14,7 @@ ClickToKnow 是 macOS 菜单栏划词释义应用：全局快捷键取词（AX �
 
 ```bash
 swift build          # 构建（必须完整 Xcode 工具链，见下）
-swift test           # 全量单测（当前 452 项，含 1 项默认跳过的性能基准）
+swift test           # 全量单测（当前 486 项，含 1 项默认跳过的性能基准）
 ./Scripts/package.sh # 本机打包统一入口，产出 dist/ClickToKnow.app + dmg/zip
 ```
 
@@ -30,7 +30,7 @@ swift test           # 全量单测（当前 452 项，含 1 项默认跳过的�
 Sources/ClickToKnow/
 ├── App/            AppDelegate（查询编排）/ 菜单栏 / 设置窗口壳 / 系统设置直达
 ├── Selection/      全局快捷键（Carbon）+ AX 直读 + ⌘C 抓词事务 + 剪贴板保护 + 划词触发引擎（SelectionPopupMonitor）
-├── Interpretation/ 提示词合成 + 四种 API 协议 Provider（释义 / 追问）+ 查询快照/缓存/指纹 + 连接测试
+├── Interpretation/ 提示词合成 + 五种 API 协议 Provider（释义 / 追问，B站翻译仅释义侧）+ 查询快照/缓存/指纹 + 连接测试
 ├── Config/         AppConfig（UserDefaults 多配置、追问开关与快捷词、划词开关与最小字数）/ 钥匙串密钥存储 / 供应商预设 / 日志
 ├── Status/         AppStatusModel 状态聚合 + 辅助功能授权三态 + 历史存储（SQLite）
 └── UI/             悬浮窗 ResultPopover / 划词操作条 SelectionPopupPanel / 追问面板 FollowUpPanel / Markdown 渲染 / 设置中心 / 历史窗口
@@ -54,11 +54,13 @@ docs/                     本地优化清单与方案（已 gitignore，不入�
 - 追问面板的拖动入口固定为「标题区 `HeaderView` + 卡片空白」：`borderless + nonactivating` 面板没有标题栏，`HeaderView` 覆写 `hitTest` 才不会被 `NSTextField` 吞掉按下事件；输入区必须反向禁止背景拖动（点击聚焦输入框）。拖动后靠 `pinnedTopLeft` 钉住顶边，流式内容变高只向下长。
 - 对话区自动跟随以 `ChatTranscriptView.sticksToBottom` 为准（监听 clipView `boundsDidChangeNotification`，距底 ≤ 24pt 即贴底）：流式增量调用不带参数的 `scrollToBottom()`，用户翻看上一轮时不被拽回；只有新提问 / 新回答块才 `scrollToBottom(force: true)`。`render` 与 `scrollToBottom` 必须成对调用——内容变高本身不触发滚动通知，`sticksToBottom` 只在滚动时重判。
 - **划词弹窗是第二条取词入口，不是第二条查询路径**：`SelectionPopupMonitor`（鼠标 down/drag/up 序列 → 200ms 防抖 → 代际校验 → 五重抑制 → AX 直读 → 展示前复核）只负责「什么时候取词」，`SelectionPopupPanel`（无边框 nonactivating 胶囊、纯 AppKit 手排）只负责「把动作按钮画出来」，查询一律回到 `handleSelectedText(_:at:context:bypassCache:styleOverride:)`。`styleOverride` 只经 `QuerySnapshot.overridingExplanationStyle(_:)` 覆写模板一个维度（不重推 `usesLLM` / `sendsContext`、不改持久化设置），`promptVersion` / `QueryFingerprint.version` 不升（R6.5）。「翻译」在 `usesLLM == false` 时**不回落系统词典**、不写缓存与历史，只给引导 + 重新查询。
+- **翻译模型可与释义模型拆分**（`AppConfig.usesSeparateTranslationModel`，默认关闭）：`ProviderFactory.snapshot(for:from:)` 的 `style` 参数同时决定模板与配置——本次模板是 `.translation` 且开关打开、`translationProfileID` 命中现存配置时，端点 / 模型 / 协议 / 密钥 / 配置指纹改取翻译配置，否则回落生效配置。**`AppDelegate` 必须用 `snapshot(for: styleOverride)` 一次定好「模板 + 模型」**，不得先按释义配置建快照再 `overridingExplanationStyle`（那会把翻译请求发给释义模型）。缓存键 / 历史指纹因含 profileID、apiProtocol、model 天然分键，`promptVersion` / `QueryFingerprint.version` 不升。翻译专用协议（`bilibiliTranslate`）不实现 `FollowUpAsking`，`followUpAvailable` 必须真问 `ProviderFactory.makeFollowUpAsker`——只按 `usesLLM` 判断会露出一个点了没反应的「提问」按钮。
+- **B站免费翻译接口**（`APIProtocol.bilibiliTranslate`）：端点 `<baseURL>/chat/completions`，请求体是官方示例的**单条 user 消息**（无 system 消息）+ `temperature: 0` + `max_tokens: 1024` + `chat_template_kwargs.enable_thinking: false`；翻译指令由模板 / 输出语言 / 自定义提示词生成，上下文前置并标注「不要翻译这部分」；密钥为空**不发** Authorization（免费端点，空 Bearer 会被网关判为无效）；「免密钥」按协议判定（`APIProtocol.isTranslationOnly`），不只靠 baseURL 反查预设，端点改成镜像地址仍算可用。它只会翻译，设置列表标注「仅翻译」；**不要**给它加追问实现。
 - **AX 直读的三级策略**（`AXSelectionReader`）：① 聚焦元素的 `AXSelectedText`；② 读不到就沿祖先链（至多 6 级）找「确实有选中文本」的元素——Safari / Chrome 把网页文本挂在 `AXWebArea` 上，聚焦元素往往只是它的子节点；③ 再退回 `AXSelectedTextMarkerRange` + `AXStringForTextMarkerRange`（WebKit/Blink 的网页选区常只暴露标记范围）。选区矩形同理：优先按字符区间算，否则用 `AXBoundsForTextRange` / `AXBoundsForTextMarkerRange`，都拿不到才退回鼠标抬起点。Chromium 系（Chrome / Edge / Electron）默认**不构建 AX 树**（连 `kAXFocusedUIElement` 都返回 NoValue）：先按需设置 `AXManualAccessibility` / `AXEnhancedUserInterface` 再重试，该开关留在目标进程内、读完不关（反复开关会让每次取词多付一次树重建）。诊断日志只记层级 / role / 错误码，**不记选中文本**。
 - 划词操作条的关闭全集：点按钮 / 点外部 / 任意按键 / 10 秒无操作 / 前台应用切换 / 暂停取词 / 关开关 / LLM 或隐私配置变更 / **任一查询开始或取词失败提示**（`handleSelectedText` 与 `handleSelectionFailure` 入口都会 `close()`，幂等）。它与结果弹窗**互不持有状态**：不暂停、不刷新结果弹窗的阅读倒计时。自动路径**永不触碰剪贴板**（不模拟 ⌘C），键盘选区不触发，任何抑制都静默（debug 日志不含选中文本）。
 
 ### 提示词与指纹
-- 系统提示词合成单点收敛在 `ExplanationStyle.systemPrompt(outputLanguage:customPrompt:)`，四种协议统一经 `LLMEndpointConfig.systemPrompt` 取用。自定义提示词是**附加要求**，不替换模板。
+- 系统提示词合成单点收敛在 `ExplanationStyle.systemPrompt(outputLanguage:customPrompt:)`，各协议统一经 `LLMEndpointConfig.systemPrompt` 取用（B站翻译在非翻译模板下同样取它当指令）。自定义提示词是**附加要求**，不替换模板。
 - 追问有独立的提示词合成 `FollowUpPrompt.systemPrompt(userPrompt:)`（经 `LLMEndpointConfig.followUpSystemPrompt` 取用）：不套释义模板的字段格式，但沿用输出语言与自定义要求两条约束；用户消息固定「问题在前、选中文本围栏包裹、上下文可选（空串等同 nil）」。
 - 缓存键必须覆盖所有改变释义内容的输入：来源（词典/LLM）、词条（保留大小写）、上下文摘要、端点、模型、协议、配置 id、模板、输出语言、自定义提示词摘要。
 - **提示词语义或指纹维度变化时，必须递增 `InterpretationCache.promptVersion` 与 `QueryFingerprint.version`**；历史指纹由缓存键派生，两处不得漂移。自定义提示词只以 SHA-256 摘要进指纹，原文不落日志与历史库。
@@ -71,7 +73,7 @@ docs/                     本地优化清单与方案（已 gitignore，不入�
 - 删除词条必须**级联删除其追问**（`HistoryStore.remove(id:)`），`HistoryListing.visible` 的逐条口径只用于导出与计数，两者不能混用。
 
 ### 配置与状态
-- `AppConfig` 任何写配置的入口（setter / 密钥读写 / profile 增删）都必须发 `llmConfigChangedNotification`：AppDelegate 据此清内存缓存，AppStatusModel 据此刷新。漏发 = 跨页状态过期 + 旧缓存串味。**唯一例外**是不改变释义内容、也不进缓存键的纯 UI 开关（`showsFollowUpPrompt` / `followUpShortcuts` / `pinsFollowUpPanel`）：它们刻意不广播，否则 AppDelegate 会清缓存并关掉正在展示的弹窗。`showsDockIcon`（程序坞图标显隐）同属这类纯 UI 开关，但额外发一条**专用**广播 `dockIconVisibilityChangedNotification`，AppDelegate 只据此切激活策略（`.regular` ↔ `.accessory`），不碰查询会话与缓存。划词弹窗的两条键同理：`selectionPopupEnabled` 只在值变化时发专用广播 `selectionPopupSettingsChangedNotification`（AppDelegate 据此装卸鼠标监听并收起操作条，**不发** llmConfigChanged），`selectionPopupMinLength` 属纯行为开关，**不广播**（触发器每次判定实时读取，读侧按 `1...20` 收敛）。
+- `AppConfig` 任何写配置的入口（setter / 密钥读写 / profile 增删）都必须发 `llmConfigChangedNotification`：AppDelegate 据此清内存缓存，AppStatusModel 据此刷新。漏发 = 跨页状态过期 + 旧缓存串味。**唯一例外**是不改变释义内容、也不进缓存键的纯 UI 开关（`showsFollowUpPrompt` / `followUpShortcuts` / `pinsFollowUpPanel`）：它们刻意不广播，否则 AppDelegate 会清缓存并关掉正在展示的弹窗。`showsDockIcon`（程序坞图标显隐）同属这类纯 UI 开关，但额外发一条**专用**广播 `dockIconVisibilityChangedNotification`，AppDelegate 只据此切激活策略（`.regular` ↔ `.accessory`），不碰查询会话与缓存。划词弹窗的两条键同理：`selectionPopupEnabled` 只在值变化时发专用广播 `selectionPopupSettingsChangedNotification`（AppDelegate 据此装卸鼠标监听并收起操作条，**不发** llmConfigChanged），`selectionPopupMinLength` 属纯行为开关，**不广播**（触发器每次判定实时读取，读侧按 `1...20` 收敛）。翻译模型两条键（`usesSeparateTranslationModel` / `translationProfileID`）**不是纯 UI 开关**：它们决定翻译实际发往哪个端点 / 模型，会改变释义内容，setter 值变化即发 `llmConfigChangedNotification`。删除配置要清掉指向它的 `translationProfileID`；编辑导致端点主机变化（生成新 UUID）时要把 `translationProfileID` 重映射到 replacement，否则选中项悬空、设置页显示一个不存在的选择。
 - LLM 可用性判定唯一口径是 `AppConfig.LLMStatus` 三态（notConfigured / missingKey / ready），任何页面不得自行用布尔值重新推断。
 - 密钥读取优先级：环境变量 → 本次运行 → 按 profile 的钥匙串条目 → 已归属的遗留明文。密钥按 profile 隔离写入（`setAPIKey(_:for:)`）。
 
@@ -85,7 +87,7 @@ docs/                     本地优化清单与方案（已 gitignore，不入�
 - **持久化 rawValue 是契约**：`APIProtocol` / `ExplanationStyle` / `OutputLanguage` 等枚举的 rawValue 直接进 UserDefaults / SQLite，已发布值不得修改（`openAICompatible` 是保留的历史键名）。
 - SwiftUI 约束：设置窗口固定 contentSize（当前高 700）不可调大小，加行要评估高度；`NSViewRepresentable` 进 Form 必须 `.frame(maxWidth: .infinity)` 否则塌陷为 0 宽。
 - 设置中心交互分工：LLM 页只做「结论卡 + 列表」，字段编辑与连接测试一律进弹窗（`LLMProfileEditorSheet` / `CustomPromptEditorSheet` / `FollowUpShortcutsEditorSheet`）；快捷键页先录制后「应用」两步式。弹窗提示分校验错误（红）与中性信息（secondary）两级。
-- 新增 LLM 协议：实现 `InterpretationProvider`（可选 `StreamingInterpretationProvider` / `LLMPinging` / `StreamingFollowUpAsking`），在 `ProviderFactory` 注册；请求统一走 `LLMProviderSupport.makeSession()`。释义与追问只差 system/user 两段文本，请求体构造必须复用同一个 body 函数，不得复制粘贴鉴权与消息结构。
+- 新增 LLM 协议：实现 `InterpretationProvider`（可选 `StreamingInterpretationProvider` / `LLMPinging` / `StreamingFollowUpAsking`），在 `ProviderFactory` 注册；请求统一走 `LLMProviderSupport.makeSession()`。释义与追问只差 system/user 两段文本，请求体构造必须复用同一个 body 函数，不得复制粘贴鉴权与消息结构；OpenAI 兼容类的**响应解析与流式解析**统一走 `LLMProviderSupport.fetchChatContent` / `streamChatContent` / `makeLLMResult`，不要各写一份 `choices[].message.content`。
 - `nonactivating` 面板要接收键盘输入必须子类放开 `canBecomeKey`（见 `FollowUpPanel.KeyablePanel`），不要改成激活应用抢前台焦点；无边框窗口的高度不能依赖 `systemLayoutSizeFitting`（NSStackView 不支持），用「根视图给足高度 → 两次 `layoutSubtreeIfNeeded()` → 量内容 frame」回填。
 
 ## 测试规范

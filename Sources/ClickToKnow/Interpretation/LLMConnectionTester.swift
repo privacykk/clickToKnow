@@ -19,6 +19,7 @@ struct LLMConnectionTester {
         case .openAIResponses: return OpenAIResponsesProvider(config: config)
         case .anthropic: return AnthropicProvider(config: config)
         case .gemini: return GeminiProvider(config: config)
+        case .bilibiliTranslate: return BilibiliTranslateProvider(config: config)
         }
     }) {
         self.makeProvider = makeProvider

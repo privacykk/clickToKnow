@@ -13,8 +13,15 @@ enum APIProtocol: String, CaseIterable, Identifiable, Codable {
     case anthropic
     /// Google Gemini 原生 API
     case gemini
+    /// 哔哩哔哩免费翻译接口（index-translate）：请求体与 Chat Completions 同构，
+    /// 但带翻译专用参数（temperature 0 / max_tokens / enable_thinking=false），且无需鉴权
+    case bilibiliTranslate
 
     var id: String { rawValue }
+
+    /// 是否为「只会翻译」的专用协议：这类配置适合放进「翻译模型」槽位，
+    /// 用作释义模型时只能按释义模板强行下发，效果不如通用模型（UI 据此给出提示）。
+    var isTranslationOnly: Bool { self == .bilibiliTranslate }
 
     /// 设置页展示用的协议名
     var displayName: String {
@@ -23,6 +30,7 @@ enum APIProtocol: String, CaseIterable, Identifiable, Codable {
         case .openAIResponses: return "OpenAI Responses"
         case .anthropic: return "Anthropic Messages"
         case .gemini: return "Gemini API"
+        case .bilibiliTranslate: return "B站翻译（免费）"
         }
     }
 }

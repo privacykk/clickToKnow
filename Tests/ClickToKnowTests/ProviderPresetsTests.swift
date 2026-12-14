@@ -2,7 +2,7 @@ import XCTest
 
 @testable import ClickToKnow
 
-/// 预设反查与不变量：URL 归一化匹配、Ollama 免密钥唯一性、自定义项空值、协议归属。
+/// 预设反查与不变量：URL 归一化匹配、免密钥预设集合、自定义项空值、协议归属。
 final class ProviderPresetsTests: XCTestCase {
     /// 已知端点反查（尾斜杠/大小写不敏感）
     func testMatchingKnownPresetsIgnoresTrailingSlashAndCase() {
@@ -24,13 +24,27 @@ final class ProviderPresetsTests: XCTestCase {
         XCTAssertNil(ProviderPresets.matching(baseURL: ""))
     }
 
-    func testOllamaIsTheOnlyKeyOptionalPreset() {
+    /// 只有「本地 Ollama」与「免费 B 站翻译」允许空密钥：其余预设缺密钥都必须回落系统词典
+    func testKeyOptionalPresetsAreOllamaAndBilibiliTranslate() {
+        let keyOptionalIDs = Set(ProviderPresets.all.filter(\.apiKeyOptional).map(\.id))
+        XCTAssertEqual(keyOptionalIDs, ["ollama", ProviderPresets.bilibiliTranslateID])
         for preset in ProviderPresets.all {
             XCTAssertEqual(
-                preset.apiKeyOptional, preset.id == "ollama",
-                "\(preset.id) 的 apiKeyOptional 预期与 ollama 判定一致"
+                preset.apiKeyOptional,
+                preset.id == "ollama" || preset.id == ProviderPresets.bilibiliTranslateID,
+                "\(preset.id) 的 apiKeyOptional 不符合预期"
             )
         }
+    }
+
+    /// 免费 B 站翻译预设：端点、模型、协议三件套必须与官方示例一致（一键添加依赖它）
+    func testBilibiliTranslatePresetMatchesOfficialEndpoint() {
+        let preset = ProviderPresets.bilibiliTranslate
+        XCTAssertEqual(preset.baseURL, "https://index-translate.bilibili.com/v1")
+        XCTAssertEqual(preset.apiProtocol, .bilibiliTranslate)
+        XCTAssertTrue(preset.suggestedModels.contains("Index-Translate-35B-A3B"))
+        XCTAssertTrue(preset.apiKeyOptional, "免费端点不应要求密钥")
+        XCTAssertEqual(ProviderPresets.matching(baseURL: preset.baseURL)?.id, preset.id)
     }
 
     func testCustomPresetCarriesNoValues() {
@@ -53,6 +67,7 @@ final class ProviderPresetsTests: XCTestCase {
             switch preset.id {
             case "anthropic": expected = .anthropic
             case "gemini": expected = .gemini
+            case ProviderPresets.bilibiliTranslateID: expected = .bilibiliTranslate
             default: expected = .openAICompatible
             }
             XCTAssertEqual(preset.apiProtocol, expected, "\(preset.id) 的 apiProtocol 不符合预期")

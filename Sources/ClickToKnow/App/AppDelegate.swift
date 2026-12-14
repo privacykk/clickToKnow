@@ -372,12 +372,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let requestID = querySession.begin()
 
         // 查询开始时冻结配置：缓存键、Provider、历史归属都取自这一份快照，
-        // 中途改配置/切模型不会让「按旧端点请求的结果写进新配置的缓存键」
-        var snapshot = ProviderFactory.snapshot()
-        if let styleOverride {
-            // 只覆写模板维度：端点 / 模型 / 协议 / 密钥 / 语言 / 自定义提示词与 usesLLM 全等（R6.4）
-            snapshot = snapshot.overridingExplanationStyle(styleOverride)
-        }
+        // 中途改配置/切模型不会让「按旧端点请求的结果写进新配置的缓存键」。
+        // 模板在快照里一次定好：模板为「翻译」且开启了独立翻译模型时，端点/模型也一并取翻译配置
+        // （否则先按释义配置建快照再覆写模板，翻译请求会发错模型）
+        let snapshot = ProviderFactory.snapshot(for: styleOverride)
         let requestContext = snapshot.contextForRequest(context)
         let retry: () -> Void = { [weak self] in
             // 「重新查询」绕过两层缓存：内存缓存与本地历史都不看一眼，直接请求；
@@ -514,9 +512,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                       askEnabled: followUpAvailable)
     }
 
-    /// 「提问」入口是否展示：设置开关打开且本次释义有可追问的素材
+    /// 「提问」入口是否展示：设置开关打开、本次释义有可追问的素材，且所用 Provider 真的能追问。
+    /// 翻译专用协议（B 站翻译）不实现 `FollowUpAsking`，此时入口必须藏起来——
+    /// 只按 `usesLLM` 判断会露出一个点了没反应的按钮。
     private var followUpAvailable: Bool {
-        pendingFollowUp != nil && AppConfig.shared.showsFollowUpPrompt
+        guard AppConfig.shared.showsFollowUpPrompt, let pending = pendingFollowUp else { return false }
+        return ProviderFactory.makeFollowUpAsker(pending.snapshot) != nil
     }
 
     // MARK: - 对选中内容提问
@@ -573,10 +574,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 「翻译」动作在 LLM 未就绪时的引导文案：明确说明「为什么没有结果」与「去哪里解决」，
     /// 而不是回落成一份看起来像翻译、实际是词典释义的内容。
+    /// 文案同时覆盖「翻译使用独立模型」的情况——失败时快照已冻结，不再回读配置判断是谁不可用，
+    /// 一句提示两种场景都适用，不会误导。
     private static let translationRequiresLLMHint = """
     翻译需要可用的大模型（当前未配置、缺少密钥，或已开启「仅本地词典」）。系统词典只能给出释义，不能代替翻译。
 
-    请到菜单栏「设置… → 大模型」完成配置，然后点「重新查询」。
+    请到菜单栏「设置… → 大模型」完成配置；若已开启「翻译使用独立模型」，请检查所选翻译模型是否可用。修正后点「重新查询」。
     """
 
     /// 展示失败提示：附设置入口指引，便于自查配置

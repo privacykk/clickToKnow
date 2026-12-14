@@ -21,6 +21,10 @@ struct LLMSettingsTabView: View {
     /// 追问快捷提示词摘要（弹窗保存后从 AppConfig 重新拉取）
     @State private var followUpShortcuts = AppConfig.shared.followUpShortcuts
     @State private var followUpEditorPresented = false
+    /// 翻译是否使用独立模型（默认关闭 = 与释义共用）；开启后下方选择具体配置
+    @State private var usesSeparateTranslationModel = AppConfig.shared.usesSeparateTranslationModel
+    /// 独立翻译模型选中的配置 id（nil = 跟随释义模型）
+    @State private var translationProfileID = AppConfig.shared.translationProfileID
     @EnvironmentObject private var statusModel: AppStatusModel
 
     /// 配置列表的刷新信号：保存/删除/切换后经 reload() 重新赋值，
@@ -120,6 +124,45 @@ struct LLMSettingsTabView: View {
                 }
                 Toggle("流式显示释义", isOn: persisted($streamsResults) { AppConfig.shared.streamsLLMResults = $0 })
                     .help("如果 API 端点或代理仅支持整包响应，可关闭此项。")
+            }
+
+            Section("翻译模型") {
+                Toggle(
+                    "翻译使用独立模型",
+                    isOn: persisted($usesSeparateTranslationModel) {
+                        AppConfig.shared.usesSeparateTranslationModel = $0
+                    }
+                )
+                .help("开启后，「翻译」动作（划词弹窗的翻译按钮，或释义模板选「翻译」）使用下面的翻译模型；"
+                      + "关闭则与释义共用同一个模型。")
+                if usesSeparateTranslationModel {
+                    Picker(
+                        "翻译模型",
+                        selection: persisted($translationProfileID) {
+                            AppConfig.shared.translationProfileID = $0
+                        }
+                    ) {
+                        Text("跟随释义模型").tag(UUID?.none)
+                        ForEach(snapshot.rows, id: \.profile.id) { row in
+                            Text(translationProfileTitle(row.profile)).tag(Optional(row.profile.id))
+                        }
+                    }
+                    .help("从已配置的 API 里选一套给翻译用；也可以点下面的按钮添加免费的 B 站翻译模型。")
+                    HStack(alignment: .firstTextBaseline) {
+                        Button { addFreeBilibiliTranslationModel() } label: {
+                            Label("添加免费 B 站翻译模型", systemImage: "plus.circle")
+                        }
+                        .neutralActionStyle()
+                        .help("哔哩哔哩 index-translate 接口，无需 API Key；添加后会自动选为翻译模型。")
+                        Spacer(minLength: CTKSpacing.m)
+                        translationModelStatus(snapshot)
+                    }
+                } else {
+                    Text("关闭时翻译与释义共用同一个模型；开启后可指定另一套模型，或一键添加免费的 B 站翻译。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             Section("已配置的 API") {
@@ -321,6 +364,80 @@ struct LLMSettingsTabView: View {
         }
     }
 
+    // MARK: - 翻译模型
+
+    /// 翻译模型下拉里的单行标题：模型名 + 协议（协议名能直接看出是不是 B 站免费翻译）
+    private func translationProfileTitle(_ profile: APIProfile) -> String {
+        profile.model.isEmpty
+            ? profile.apiProtocol.displayName
+            : "\(profile.model) · \(profile.apiProtocol.displayName)"
+    }
+
+    /// 翻译模型行内状态：说明当前实际生效的翻译配置与可用性。
+    /// 只从 body 顶部那份 snapshot 派生，不在渲染期再回读 AppConfig 做全量解码。
+    private func translationModelStatus(_ snapshot: AppConfig.ProfileSnapshot) -> some View {
+        let status = translationModelStatusText(snapshot)
+        return Text(status.text)
+            .font(.footnote)
+            .foregroundStyle(status.isWarning ? Color.orange : Color.secondary)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// 状态文案的纯逻辑部分：ViewBuilder 里不能写「分支赋值」的普通语句，故单独成函数
+    private func translationModelStatusText(
+        _ snapshot: AppConfig.ProfileSnapshot
+    ) -> (text: String, isWarning: Bool) {
+        let selected = translationProfileID.flatMap { id in
+            snapshot.rows.first { $0.profile.id == id }
+        }
+        let model = selected?.profile.model
+            ?? snapshot.activeProfile?.model
+            ?? ""
+        guard let selected else {
+            guard snapshot.activeProfile != nil else {
+                return ("还没有可用的翻译模型", true)
+            }
+            return ("未选择，翻译跟随释义模型「\(model)」", snapshot.llmStatus != .ready)
+        }
+        switch selected.status {
+        case .ready:
+            return ("翻译将使用「\(model)」", false)
+        case .missingKey:
+            return ("「\(model)」缺少密钥，翻译会提示不可用", true)
+        case .notConfigured:
+            return ("「\(model)」配置不完整，翻译会提示不可用", true)
+        }
+    }
+
+    /// 一键添加免费 B 站翻译模型并选用：已有同端点同协议的配置就复用，避免每点一次多一条。
+    /// 添加的是普通 API 配置（出现在下方列表），这样还能复用「测试连接 / 拉取模型」等既有能力。
+    private func addFreeBilibiliTranslationModel() {
+        let preset = ProviderPresets.bilibiliTranslate
+        let config = AppConfig.shared
+        let existing = config.apiProfiles.first {
+            $0.apiProtocol == preset.apiProtocol && $0.baseURL == preset.baseURL
+        }
+        let profile: APIProfile
+        if let existing {
+            profile = existing
+        } else {
+            profile = config.upsertProfile(APIProfile(
+                apiProtocol: preset.apiProtocol,
+                baseURL: preset.baseURL,
+                model: preset.suggestedModels.first ?? "Index-Translate-35B-A3B"
+            ))
+        }
+        config.usesSeparateTranslationModel = true
+        config.translationProfileID = profile.id
+        notice = existing == nil
+            ? "已添加免费 B 站翻译模型「\(profile.model)」，划词「翻译」将使用它。"
+            : "已选「\(profile.model)」作为翻译模型（免费，无需 API Key）。"
+        noticeIsError = false
+        reload()
+        statusModel.refresh()
+    }
+
     // MARK: - 已配置列表
 
     /// 行的全部派生信息（生效 / 状态 / 密钥）来自快照，不再逐行回读 AppConfig
@@ -430,7 +547,9 @@ struct LLMSettingsTabView: View {
     private func rowStatusText(_ row: AppConfig.ProfileSnapshot.Row) -> String {
         let prefix = row.isActive ? "使用中" : "未启用"
         switch row.status {
-        case .ready: return "\(prefix) · 可用"
+        case .ready:
+            // 翻译专用协议用作释义模型只能强行按释义模板下发，行内提前点明，避免用户误以为它擅长释义
+            return row.profile.apiProtocol.isTranslationOnly ? "\(prefix) · 可用（仅翻译）" : "\(prefix) · 可用"
         case .missingKey:
             if row.keySource == .keychainNeedsAuthorization {
                 return "\(prefix) · 需要授权访问密钥"
@@ -451,6 +570,8 @@ struct LLMSettingsTabView: View {
     private func reload() {
         profiles = AppConfig.shared.apiProfiles
         followUpShortcuts = AppConfig.shared.followUpShortcuts
+        usesSeparateTranslationModel = AppConfig.shared.usesSeparateTranslationModel
+        translationProfileID = AppConfig.shared.translationProfileID
     }
 
     /// 把本地 @State 与 AppConfig 写入口接成一个 Binding：选值即持久化，
@@ -486,7 +607,9 @@ struct LLMSettingsTabView: View {
         guard AppConfig.shared.activeProfile?.id != profile.id else { return }
         AppConfig.shared.activeProfileID = profile.id
         reload()
-        notice = "已切换当前使用的 API：「\(profile.model)」"
+        notice = profile.apiProtocol.isTranslationOnly
+            ? "已切换当前使用的 API：「\(profile.model)」。该配置仅擅长翻译，适合配合释义模板「翻译」使用。"
+            : "已切换当前使用的 API：「\(profile.model)」"
         noticeIsError = false
         statusModel.refresh()
     }

@@ -21,6 +21,20 @@ enum ProviderPresets {
     /// 「自定义」预设的保留 id；匹配不到任何预设时 UI 落到该项
     static let customID = "custom"
 
+    /// 免费 B 站翻译预设的 id（「翻译模型」一键创建与单测引用）
+    static let bilibiliTranslateID = "bilibili-translate"
+
+    /// 哔哩哔哩免费翻译接口：无需 API Key，模型为专用翻译模型。
+    /// 端点根地址带 /v1（与官方的 /v1/chat/completions、/v1/models 拼接口径一致）。
+    static let bilibiliTranslate = ProviderPreset(
+        id: bilibiliTranslateID,
+        name: "哔哩哔哩翻译（免费）",
+        baseURL: "https://index-translate.bilibili.com/v1",
+        suggestedModels: ["Index-Translate-35B-A3B", "Index-Translate-9B"],
+        apiKeyOptional: true,
+        apiProtocol: .bilibiliTranslate
+    )
+
     /// 内置预设列表；末尾固定为「自定义」项（空端点，仅作 UI 占位）
     static let all: [ProviderPreset] = [
         .init(id: "deepseek", name: "DeepSeek",
@@ -51,6 +65,7 @@ enum ProviderPresets {
               baseURL: "https://generativelanguage.googleapis.com/v1beta",
               suggestedModels: ["gemini-2.5-flash", "gemini-2.5-pro"], apiKeyOptional: false,
               apiProtocol: .gemini),
+        bilibiliTranslate,
         .init(id: "ollama", name: "Ollama（本地）",
               baseURL: "http://localhost:11434/v1",
               suggestedModels: ["llama3.1", "qwen2.5"], apiKeyOptional: true,

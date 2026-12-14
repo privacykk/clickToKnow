@@ -188,4 +188,105 @@ enum LLMProviderSupport {
     - **相关术语**：0-2 个；没有则省略本行
     全文控制在 150 字以内，直接回答，不要寒暄，不要重复用户输入，不要用代码围栏包裹。
     """
+
+    // MARK: - OpenAI 兼容 chat/completions 的共享收发
+
+    /// 非流式响应：正文在 choices[0].message.content
+    struct ChatCompletionResponse: Decodable {
+        struct Choice: Decodable {
+            struct Message: Decodable { let content: String }
+            let message: Message
+        }
+        let choices: [Choice]
+    }
+
+    /// SSE 增量块：正文在 choices[0].delta.content（首块只带 role，content 为 nil）
+    struct ChatCompletionChunk: Decodable {
+        struct Choice: Decodable {
+            struct Delta: Decodable { let content: String? }
+            let delta: Delta
+        }
+        let choices: [Choice]
+    }
+
+    /// 发起 chat/completions 非流式请求并取回正文。
+    /// 所有 OpenAI 兼容类协议（含哔哩哔哩翻译）共用，错误归类与「空正文即坏响应」口径一致。
+    static func fetchChatContent(
+        _ request: URLRequest, session: URLSession, timeoutSeconds: Int = 20
+    ) async throws -> String {
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let urlError as URLError {
+            throw networkError(urlError, timeoutSeconds: timeoutSeconds)
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw InterpretationError.badResponse
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw serverError(status: http.statusCode, data: data)
+        }
+        let decoded: ChatCompletionResponse
+        do {
+            decoded = try JSONDecoder().decode(ChatCompletionResponse.self, from: data)
+        } catch {
+            throw InterpretationError.badResponse
+        }
+        guard let raw = decoded.choices.first?.message.content, !raw.isEmpty else {
+            throw InterpretationError.badResponse
+        }
+        return raw
+    }
+
+    /// 发起 chat/completions SSE 请求：逐行解析 `data: {...}`，返回累积正文。
+    /// 每个增量经 onDelta 回调一次（累积正文，不是单片增量）；取消时 URLSession 抛 CancellationError/取消类 URLError。
+    static func streamChatContent(
+        _ request: URLRequest, session: URLSession,
+        onDelta: @escaping @MainActor (String) -> Void
+    ) async throws -> String {
+        let bytes: URLSession.AsyncBytes
+        let response: URLResponse
+        do {
+            (bytes, response) = try await session.bytes(for: request)
+        } catch let urlError as URLError {
+            throw networkError(urlError)
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            throw InterpretationError.badResponse
+        }
+        guard (200...299).contains(http.statusCode) else {
+            // 非 2xx 时收集错误响应体：状态码 + 片段是定位 401/404 的关键
+            var errorData = Data()
+            for try await byte in bytes { errorData.append(byte) }
+            throw serverError(status: http.statusCode, data: errorData)
+        }
+
+        var accumulated = ""
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            guard line.hasPrefix("data:") else { continue }
+            let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            if payload == "[DONE]" { break }
+            guard let jsonData = payload.data(using: .utf8),
+                  let chunk = try? JSONDecoder().decode(ChatCompletionChunk.self, from: jsonData),
+                  let piece = chunk.choices.first?.delta.content else { continue }
+            accumulated += piece
+            await onDelta(accumulated)
+        }
+        guard !accumulated.isEmpty else {
+            throw InterpretationError.badResponse
+        }
+        return accumulated
+    }
+
+    /// LLM 结果收尾：去首尾空白、剥偶发代码围栏，统一标为 LLM 来源（释义与追问共用）
+    static func makeLLMResult(term: String, raw: String) -> Interpretation {
+        Interpretation(
+            term: term,
+            content: stripCodeFence(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+            source: .llm
+        )
+    }
 }

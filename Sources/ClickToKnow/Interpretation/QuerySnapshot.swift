@@ -42,9 +42,11 @@ struct QuerySnapshot: Equatable {
         self.baseURL = baseURL
         self.model = model
         self.apiKey = sanitizedKey
-        // 判定规则与 AppConfig.llmStatus 的 .ready 完全一致（端点/模型齐备 + 密钥或密钥可选预设）
+        // 判定规则与 AppConfig.llmStatus 的 .ready 完全一致（端点/模型齐备 + 密钥，或协议/预设本身免密钥）
         self.usesLLM = !localDictionaryOnly
-            && AppConfig.llmStatus(baseURL: baseURL, apiKey: sanitizedKey, model: model) == .ready
+            && AppConfig.llmStatus(
+                baseURL: baseURL, apiKey: sanitizedKey, model: model, apiProtocol: apiProtocol
+            ) == .ready
         self.sendsContext = sendsContext
         self.explanationStyle = explanationStyle
         self.outputLanguage = outputLanguage
@@ -56,13 +58,17 @@ struct QuerySnapshot: Equatable {
         usesLLM && sendsContext ? context : nil
     }
 
-    /// 覆写释义模板后的新快照：「翻译」动作专用（不改用户持久化的释义模板设置）。
+    /// 覆写释义模板后的新快照：只有 `explanationStyle` 一个维度变化（不改用户持久化的模板设置）。
     ///
-    /// 纯派生：只有 `explanationStyle` 一个维度变化，其余字段与两项判定（`usesLLM` / `sendsContext`）
-    /// 逐项沿用原值——不重走公开 init 的 `usesLLM` 推导，因为推导依赖 `localDictionaryOnly` 这个
-    /// 未存储的入参，快照取好之后用户又改过「仅本地词典」，重新推导就会与在途查询的口径分叉。
+    /// 纯派生：其余字段与两项判定（`usesLLM` / `sendsContext`）逐项沿用原值——不重走公开 init 的
+    /// `usesLLM` 推导，因为推导依赖 `localDictionaryOnly` 这个未存储的入参，快照取好之后用户又改过
+    /// 「仅本地词典」，重新推导就会与在途查询的口径分叉。
     /// 缓存键与历史指纹本就含模板维度，因此翻译与释义天然分键，不需要递增
     /// `InterpretationCache.promptVersion` / `QueryFingerprint.version`（R6.5：未新增提示词语义与维度）。
+    ///
+    /// 生产路径已改为 `ProviderFactory.snapshot(for:)`：模板为「翻译」且开启独立翻译模型时，
+    /// 端点/模型必须在建快照时就取自翻译配置，不能靠覆写模板补齐。本方法保留为「只改模板」的
+    /// 纯函数语义，并继续作为 R6.5 的回归基准（模板维度不翻转 `usesLLM`、不新增指纹维度）。
     func overridingExplanationStyle(_ style: ExplanationStyle) -> QuerySnapshot {
         QuerySnapshot(copying: self, explanationStyle: style)
     }
