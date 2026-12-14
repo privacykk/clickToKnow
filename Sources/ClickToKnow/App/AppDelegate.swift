@@ -8,6 +8,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var popover: ResultPopover?
     /// 对选中内容提问的伴随面板（释义弹窗「提问」按钮打开；懒创建复用）
     private var followUpPanel: FollowUpPanel?
+    /// 划词触发的鼠标监听引擎（开关打开时装、关闭即拆；暂停时忽略事件）
+    private var selectionPopupMonitor: SelectionPopupMonitor?
+    /// 划词操作条：只放动作按钮的轻量面板，不展示结果、不感知查询
+    private var selectionPopupPanel: SelectionPopupPanel?
+    /// 最近一次合格划词序列的素材：面板只回传「点了哪个动作」，
+    /// 选中文本 / 选区矩形 / 上下文 / 定位锚必须在这里保管到动作被点击为止
+    private var pendingSelectionPopup: (text: String, rect: NSRect?, context: String?, anchor: NSPoint)?
     /// 当前释义可供追问的素材：选中文本、上下文、查询时的配置快照，以及这条释义落历史后的记录 id。
     /// 只在本次查询真正走 LLM 时非 nil（系统词典回答不了问题）；释义弹窗关闭不清空——
     /// 追问面板是一场独立对话，素材保留到面板关闭或新查询 / 配置变更。
@@ -24,6 +31,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var historyRemovalObserver: NSObjectProtocol?
     /// 程序坞图标显隐监听（切换激活策略，不碰查询会话与弹窗）
     private var dockIconObserver: NSObjectProtocol?
+    /// 划词弹窗开关监听（开 = 装鼠标监听，关 = 拆监听并收起操作条）
+    private var selectionPopupObserver: NSObjectProtocol?
     /// 本次运行是否已自动修复过失效的辅助功能授权：只做一次，后续交给状态页 / 菜单栏手动触发
     private var didAutoRepairAccessibility = false
     /// 当前弹窗内容来自哪条历史记录（该记录被删除时要立刻关闭，不能继续展示已删除的释义）
@@ -53,6 +62,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusBarController = StatusBarController(statusModel: statusModel)
         popover = ResultPopover()
         setupSelectionMonitor()
+        // 划词入口（默认关闭）：装配动作条与触发器，只有开关打开时才真正安装鼠标监听
+        setupSelectionPopup()
         statusModel.selectionMonitor = selectionMonitor
         statusModel.refresh()
         requestAccessibilityIfNeeded()
@@ -60,6 +71,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         observeLLMConfigChanges()
         observeHistoryRemovals()
         observeDockIconChanges()
+        observeSelectionPopupSettings()
         // 启动即展示主界面：用户打开应用立刻看到配置与状态，而不是只有一枚菜单栏图标
         statusBarController?.openSettings()
         Log.app.info("LLM 配置：\(AppConfig.shared.llmStatus == .ready ? "已就绪" : "未配置（回落到系统词典）")")
@@ -72,6 +84,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let privacyObserver { NotificationCenter.default.removeObserver(privacyObserver) }
         if let historyRemovalObserver { NotificationCenter.default.removeObserver(historyRemovalObserver) }
         if let dockIconObserver { NotificationCenter.default.removeObserver(dockIconObserver) }
+        if let selectionPopupObserver { NotificationCenter.default.removeObserver(selectionPopupObserver) }
+        // 退出时同步拆掉鼠标监听：进程结束时系统会回收，但显式拆更符合「开 = 装、关 = 拆」的闭环
+        selectionPopupMonitor?.stop()
         HistoryStore.shared.flush()
     }
 
@@ -127,8 +142,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.invalidateCurrentQuery()
             if paused { self?.popover?.close() }
             self?.selectionMonitor?.setPaused(paused)
+            // 划词入口与快捷键共用「暂停」口径：暂停时同时收起操作条并作废在途触发（R1.7 / R6.2）
+            self?.selectionPopupMonitor?.setPaused(paused)
+            self?.selectionPopupPanel?.close()
             self?.statusModel.refresh()
         }
+    }
+
+    /// 装配划词入口：触发器（鼠标序列 → AX 取词）+ 操作条（翻译 / 释义）。
+    ///
+    /// 两者的分工保持不变——触发器不感知 UI、弹窗不感知查询，查询一律回到 `handleSelectedText`
+    /// 单一入口，因此缓存、历史、追问、失败提示语义与快捷键路径完全一致（R5.1 / R6.1）。
+    private func setupSelectionPopup() {
+        let panel = SelectionPopupPanel()
+        selectionPopupPanel = panel
+
+        let monitor = SelectionPopupMonitor()
+        selectionPopupMonitor = monitor
+        monitor.onTrigger = { [weak self] text, rect, context, anchor in
+            guard let self, let panel = self.selectionPopupPanel else { return }
+            self.pendingSelectionPopup = (text, rect, context, anchor)
+            panel.show(
+                actions: self.selectionPopupActions(),
+                selectionRect: rect,
+                fallbackAnchor: anchor
+            )
+        }
+
+        panel.onAction = { [weak self] action in
+            self?.performSelectionPopupAction(action)
+        }
+        // 面板自行关闭（点外部 / 按键 / 超时 / 切应用）时素材即失效：留着只会让下一次点击
+        // 误用到上一次的选中内容
+        panel.onClose = { [weak self] in
+            self?.pendingSelectionPopup = nil
+        }
+
+        // 默认关闭：升级用户不注册任何鼠标监听，行为与升级前完全一致（R1.2）
+        if AppConfig.shared.selectionPopupEnabled {
+            monitor.start()
+        }
+    }
+
+    /// 操作条的按钮集合：释义模板已是「翻译」时两个动作结果相同，只留一个避免歧义（R3.3）。
+    /// 顺序固定「翻译」在前；未来追加动作只改这里，面板按数组渲染。
+    private func selectionPopupActions() -> [SelectionPopupAction] {
+        AppConfig.shared.explanationStyle == .translation ? [.translate] : [.translate, .explain]
+    }
+
+    /// 点击「翻译 / 释义」：回到唯一查询入口，只覆写本次快照的模板维度（R4.1 / R6.4）。
+    /// 面板在回调之后自己还会幂等 close 一次；`handleSelectedText` 入口也关一次，语义一致、不叠加。
+    private func performSelectionPopupAction(_ action: SelectionPopupAction) {
+        guard let pending = pendingSelectionPopup else { return }
+        pendingSelectionPopup = nil
+        // 结果弹窗锚定到选区（与快捷键路径同一口径：选区左上角），拿不到选区时退回鼠标抬起点
+        let location = pending.rect.map { NSPoint(x: $0.minX, y: $0.maxY) } ?? pending.anchor
+        let styleOverride: ExplanationStyle?
+        switch action {
+        case .translate:
+            styleOverride = .translation
+        case .explain:
+            // 释义 = 完全沿用用户当前生效的释义模板，不做任何覆写
+            styleOverride = nil
+        }
+        handleSelectedText(
+            pending.text, at: location, context: pending.context, styleOverride: styleOverride
+        )
     }
 
     /// 让当前查询会话失效并断连：此后任何增量、成功、失败结果都不会落到 UI 或写历史。
@@ -162,6 +241,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor in
                 self?.invalidateCurrentQuery()
                 self?.popover?.close()
+                // 划词操作条描述的是「当前配置下的动作」：配置一变即失效，与结果弹窗同口径（R6.3）
+                self?.selectionPopupPanel?.close()
                 self?.cache.removeAll()
             }
         }
@@ -171,8 +252,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated {
                 self?.invalidateCurrentQuery()
                 self?.popover?.close()
+                self?.selectionPopupPanel?.close()
                 self?.cache.removeAll()
                 self?.statusModel.refresh()
+            }
+        }
+    }
+
+    /// 划词弹窗开关（AppConfig 专用广播）：开 = 装鼠标监听，关 = 拆监听并收起已展示的操作条。
+    /// 刻意不发 llmConfigChanged 那条链路——开关只是新增触发入口，不改变释义内容，
+    /// 不该清查询缓存、也不该关掉正在展示的结果弹窗。
+    private func observeSelectionPopupSettings() {
+        selectionPopupObserver = NotificationCenter.default.addObserver(
+            forName: AppConfig.selectionPopupSettingsChangedNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let enabled = AppConfig.shared.selectionPopupEnabled
+                if enabled {
+                    self.selectionPopupMonitor?.start()
+                } else {
+                    self.selectionPopupMonitor?.stop()
+                    self.selectionPopupPanel?.close()
+                    self.pendingSelectionPopup = nil
+                }
+                // 状态总览有「划词弹窗：已开启 / 已关闭」一行，与配置同一口径刷新
+                self.statusModel.refresh()
+                Log.app.info("划词弹窗：\(enabled ? "已开启" : "已关闭")")
             }
         }
     }
@@ -220,6 +326,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func handleSelectionFailure(_ failure: SelectionFailure, at location: NSPoint) {
         // 新一次取词已失败：让上一次查询失效，否则旧响应返回后会把这条提示覆盖成释义
         invalidateCurrentQuery()
+        // 取词失败提示与操作条不该同时存在：任一「查询 / 失败提示」都收起划词弹窗（R3.4）
+        selectionPopupPanel?.close()
         popover?.resetPlacement() // 提示贴新选区，不继承上一次拖动后的位置
         var message = failure.localizedMessage
         if case .noAccessibilityPermission = failure {
@@ -249,16 +357,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 选词完成的核心流程：缓存查询 → loading 反馈 → 流式/非流式释义 → 落历史。
     /// 流式增量与最终结果都校验会话代际，过期响应一律丢弃。
-    private func handleSelectedText(_ text: String, at location: NSPoint, context: String?, bypassCache: Bool = false) {
+    ///
+    /// - Parameter styleOverride: 本次查询覆写的释义模板（划词弹窗「翻译」传 `.translation`；nil = 用配置值）。
+    ///   只覆写快照的模板维度，绝不改用户持久化的设置，也不影响缓存键的其它维度。
+    private func handleSelectedText(
+        _ text: String, at location: NSPoint, context: String?, bypassCache: Bool = false,
+        styleOverride: ExplanationStyle? = nil
+    ) {
         invalidateCurrentQuery() // 新查询取代旧查询：旧请求立即断连而非仅丢弃结果
+        // 任一查询开始即收起划词操作条（含本次动作自己发起的那次，面板随后还会幂等 close 一次）
+        selectionPopupPanel?.close()
         // 新查询重新贴回选区：同一次查询后续的流式收尾/失败提示走 show 时会保留用户拖动的位置
         popover?.resetPlacement()
         let requestID = querySession.begin()
 
         // 查询开始时冻结配置：缓存键、Provider、历史归属都取自这一份快照，
         // 中途改配置/切模型不会让「按旧端点请求的结果写进新配置的缓存键」
-        let snapshot = ProviderFactory.snapshot()
+        var snapshot = ProviderFactory.snapshot()
+        if let styleOverride {
+            // 只覆写模板维度：端点 / 模型 / 协议 / 密钥 / 语言 / 自定义提示词与 usesLLM 全等（R6.4）
+            snapshot = snapshot.overridingExplanationStyle(styleOverride)
+        }
         let requestContext = snapshot.contextForRequest(context)
+        let retry: () -> Void = { [weak self] in
+            // 「重新查询」绕过两层缓存：内存缓存与本地历史都不看一眼，直接请求；
+            // 模板覆写必须一并带上，否则重查翻译会退回用户配置的释义模板
+            self?.handleSelectedText(
+                text, at: location, context: requestContext, bypassCache: true,
+                styleOverride: styleOverride
+            )
+        }
+        // 翻译守门：系统词典的结果不是翻译，冒充翻译是错误结果 —— 不回落词典，
+        // 也不写缓存 / 历史（那会把「未配置」的错误提示固化成一条可复用的历史），
+        // 只给引导 + 「重新查询」（R4.3）
+        if styleOverride == .translation, !snapshot.usesLLM {
+            showFailure(Self.translationRequiresLLMHint, for: text, at: location, retry: retry)
+            return
+        }
         // 只有真正走 LLM 的释义才支持追问（系统词典回答不了问题）；上下文沿用隐私开关裁剪后的结果。
         // threadID 先留空，释义落历史拿到记录 id 后再回填
         pendingFollowUp = snapshot.usesLLM ? (text, requestContext, snapshot, nil) : nil
@@ -277,10 +412,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             customPrompt: snapshot.customPrompt
         )
         let fingerprint = QueryFingerprint.make(from: cacheKey)
-        let retry: () -> Void = { [weak self] in
-            // 「重新查询」绕过两层缓存：内存缓存与本地历史都不看一眼，直接请求
-            self?.handleSelectedText(text, at: location, context: requestContext, bypassCache: true)
-        }
         currentReuseSourceID = nil
         if !bypassCache, let cached = cache.get(cacheKey) {
             guard querySession.isCurrent(requestID) else { return }
@@ -439,6 +570,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             entry, model: pending.snapshot.historyModel, fingerprint: nil, threadID: pending.threadID
         )
     }
+
+    /// 「翻译」动作在 LLM 未就绪时的引导文案：明确说明「为什么没有结果」与「去哪里解决」，
+    /// 而不是回落成一份看起来像翻译、实际是词典释义的内容。
+    private static let translationRequiresLLMHint = """
+    翻译需要可用的大模型（当前未配置、缺少密钥，或已开启「仅本地词典」）。系统词典只能给出释义，不能代替翻译。
+
+    请到菜单栏「设置… → 大模型」完成配置，然后点「重新查询」。
+    """
 
     /// 展示失败提示：附设置入口指引，便于自查配置
     private func showFailure(_ message: String, for text: String, at location: NSPoint, retry: @escaping () -> Void) {
