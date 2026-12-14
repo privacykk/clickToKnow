@@ -55,6 +55,32 @@ struct QuerySnapshot: Equatable {
     func contextForRequest(_ context: String?) -> String? {
         usesLLM && sendsContext ? context : nil
     }
+
+    /// 覆写释义模板后的新快照：「翻译」动作专用（不改用户持久化的释义模板设置）。
+    ///
+    /// 纯派生：只有 `explanationStyle` 一个维度变化，其余字段与两项判定（`usesLLM` / `sendsContext`）
+    /// 逐项沿用原值——不重走公开 init 的 `usesLLM` 推导，因为推导依赖 `localDictionaryOnly` 这个
+    /// 未存储的入参，快照取好之后用户又改过「仅本地词典」，重新推导就会与在途查询的口径分叉。
+    /// 缓存键与历史指纹本就含模板维度，因此翻译与释义天然分键，不需要递增
+    /// `InterpretationCache.promptVersion` / `QueryFingerprint.version`（R6.5：未新增提示词语义与维度）。
+    func overridingExplanationStyle(_ style: ExplanationStyle) -> QuerySnapshot {
+        QuerySnapshot(copying: self, explanationStyle: style)
+    }
+
+    /// 逐字段拷贝的私有 init：只会被 `overridingExplanationStyle` 使用
+    private init(copying source: QuerySnapshot, explanationStyle: ExplanationStyle) {
+        profileID = source.profileID
+        apiProtocol = source.apiProtocol
+        baseURL = source.baseURL
+        model = source.model
+        apiKey = source.apiKey
+        usesLLM = source.usesLLM
+        sendsContext = source.sendsContext
+        self.explanationStyle = explanationStyle
+        outputLanguage = source.outputLanguage
+        customPrompt = source.customPrompt
+        streamsResults = source.streamsResults
+    }
 }
 
 /// 查询代际管理：任何「新查询 / 关闭弹窗 / 暂停 / 新一次取词失败」都应让旧会话失效，
