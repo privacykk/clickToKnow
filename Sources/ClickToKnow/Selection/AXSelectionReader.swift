@@ -70,28 +70,169 @@ enum AXSelectionReader {
         // 先设 messaging timeout：后面每一次 IPC 都受它约束
         AXUIElementSetMessagingTimeout(appElement, messagingTimeout)
         var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-              let focused = focusedRef else { return nil }
+        var focusedError = AXUIElementCopyAttributeValue(
+            appElement, kAXFocusedUIElementAttribute as CFString, &focusedRef
+        )
+        if focusedError != .success {
+            // Chromium 系（Chrome / Edge / Electron 应用）在没有任何辅助技术接入时**不构建 AX 树**：
+            // 连 kAXFocusedUIElement 都返回 NoValue，选中文本自然无从读取。这里有别于「读不到选区」，
+            // 是整个应用的 AX 都没开——先请它按需开启，再重试一次。
+            Log.selection.debug("AX 聚焦元素不可得：pid=\(pid)，err=\(focusedError.rawValue)，尝试按需开启目标应用辅助功能")
+            focusedRef = nil
+            if enableAccessibilityIfNeeded(appElement) {
+                focusedError = AXUIElementCopyAttributeValue(
+                    appElement, kAXFocusedUIElementAttribute as CFString, &focusedRef
+                )
+                Log.selection.debug("按需开启后重试聚焦元素：err=\(focusedError.rawValue)")
+            }
+        }
+        guard focusedError == .success, let focusedRef else {
+            Log.selection.debug("AX 聚焦元素仍不可得：pid=\(pid)，err=\(focusedError.rawValue)")
+            return nil
+        }
         // AX 约定：focused UI element 属性必为 AXUIElement，强转是标准用法
-        let element = focused as! AXUIElement
+        let focused = focusedRef as! AXUIElement
         // 子元素的超时不随父元素继承，逐个设置
-        AXUIElementSetMessagingTimeout(element, messagingTimeout)
+        AXUIElementSetMessagingTimeout(focused, messagingTimeout)
 
+        // 选区文本不一定在「聚焦元素」上：Safari / Chrome 等浏览器把网页文本与选中区间
+        // 挂在 AXWebArea（网页文本区）上，聚焦元素可能只是它的子节点或外层分组。
+        // 因此沿祖先链由近及远找第一处「确实有选中文本」的元素；命中后，选区的字符区间、
+        // 屏幕矩形与前后文都用**同一个元素**解析——属性分散在不同层级会导致矩形与文本错位。
+        for (depth, element) in elementChain(from: focused, limit: Self.ancestorSearchDepth).enumerated() {
+            AXUIElementSetMessagingTimeout(element, messagingTimeout)
+            guard let text = selectedText(of: element, depth: depth) else { continue }
+            let range = selectedRange(of: element)
+            // 选区矩形优先按字符区间算；Chrome 等不暴露 AXSelectedTextRange 的实现
+            // 再退回文本标记范围的位置（否则弹窗只能贴鼠标，遮住选中的那行字）
+            let rect = range.flatMap { selectionRect(of: element, range: $0, primaryHeight: primaryHeight) }
+                ?? markerRect(of: element, primaryHeight: primaryHeight)
+            return Result(
+                text: text,
+                rect: rect,
+                context: includeContext
+                    ? range.flatMap {
+                        surroundingContext(of: element, range: $0, selectedText: text, limit: contextLimit)
+                    }
+                    : nil
+            )
+        }
+
+        // 网页文本区的另一种常见形态：只暴露 AXSelectedTextMarkerRange，
+        // AXSelectedText 为空。用文本标记范围取纯文本与选区矩形（矩形拿不到时退回鼠标定位）。
+        if let selection = markerSelection(of: focused, primaryHeight: primaryHeight) {
+            Log.selection.debug("AX 选中文本取自文本标记范围：\(selection.text.count) 字符")
+            return Result(text: selection.text, rect: selection.rect, context: nil)
+        }
+        Log.selection.debug("AX 未取得选中文本：pid=\(pid)，聚焦元素 role=\(role(of: focused))")
+        return nil
+    }
+
+    /// 请目标应用按需开启辅助功能（Chromium / Electron 默认不构建 AX 树）。
+    ///
+    /// 两个属性都是这类应用公开支持的通道：`AXManualAccessibility` 是 Chromium 的「手动开启」入口，
+    /// `AXEnhancedUserInterface` 是 VoiceOver 等辅助技术走的入口，任一成功即视为已请求。
+    /// 开启状态留在目标进程内（与接了一个读屏软件等效），因此**不在读完后立刻关掉**：
+    /// 反复开关会让每次取词都多付一次树重建的开销，而代价（该应用开始维护 AX 树）本来就是可读性所需。
+    @discardableResult
+    private static func enableAccessibilityIfNeeded(_ app: AXUIElement) -> Bool {
+        var enabled = false
+        for attribute in ["AXManualAccessibility", "AXEnhancedUserInterface"] {
+            let error = AXUIElementSetAttributeValue(app, attribute as CFString, kCFBooleanTrue)
+            if error == .success {
+                Log.selection.debug("已请求目标应用开启辅助功能：\(attribute)")
+                enabled = true
+            } else {
+                Log.selection.debug("请求 \(attribute) 失败：err=\(error.rawValue)")
+            }
+        }
+        return enabled
+    }
+
+    /// 文本标记范围兜底：WebKit（Safari）与 Blink（Chrome）的网页文本区常只暴露
+    /// `AXSelectedTextMarkerRange`，需分别经 `AXStringForTextMarkerRange` 与
+    /// `AXBoundsForTextMarkerRange` 才能拿到纯文本与选区矩形
+    private static func markerSelection(
+        of element: AXUIElement, primaryHeight: CGFloat
+    ) -> (text: String, rect: NSRect?)? {
+        var markerRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(
+            element, kAXSelectedTextMarkerRangeAttribute as CFString, &markerRef
+        ) == .success, let marker = markerRef else { return nil }
         var textRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextAttribute as CFString, &textRef) == .success,
+        guard AXUIElementCopyParameterizedAttributeValue(
+            element, kAXStringForTextMarkerRangeParameterizedAttribute as CFString, marker, &textRef
+        ) == .success,
               let text = textRef as? String,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return (text, markerRect(of: element, marker: marker, primaryHeight: primaryHeight))
+    }
 
-        let range = selectedRange(of: element)
-        return Result(
-            text: text,
-            rect: range.flatMap { selectionRect(of: element, range: $0, primaryHeight: primaryHeight) },
-            context: includeContext
-                ? range.flatMap {
-                    surroundingContext(of: element, range: $0, selectedText: text, limit: contextLimit)
-                }
-                : nil
+    /// 文本标记范围的屏幕矩形：从元素自身取 AXSelectedTextMarkerRange 再换算（矩形兜底入口）
+    private static func markerRect(of element: AXUIElement, primaryHeight: CGFloat) -> NSRect? {
+        var markerRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(
+            element, kAXSelectedTextMarkerRangeAttribute as CFString, &markerRef
+        ) == .success, let marker = markerRef else { return nil }
+        return markerRect(of: element, marker: marker, primaryHeight: primaryHeight)
+    }
+
+    /// 文本标记范围的屏幕矩形：AX 左上原点 → AppKit 左下原点（与按字符区间的换算同口径）
+    private static func markerRect(
+        of element: AXUIElement, marker: CFTypeRef, primaryHeight: CGFloat
+    ) -> NSRect? {
+        var rectRef: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(
+            element, kAXBoundsForTextMarkerRangeParameterizedAttribute as CFString, marker, &rectRef
+        ) == .success, let rectRef else { return nil }
+        // AX 约定：bounds 属性必为 AXValue(CGRect)
+        var axRect = CGRect.zero
+        guard AXValueGetValue(rectRef as! AXValue, .cgRect, &axRect), !axRect.isEmpty else { return nil }
+        return NSRect(
+            x: axRect.minX, y: primaryHeight - axRect.maxY, width: axRect.width, height: axRect.height
         )
+    }
+
+    /// 祖先链搜索的最大层级：聚焦元素自身 + 至多 5 级父节点。
+    /// 网页文本区通常只比聚焦元素高 1–3 级；层级再深收益递减，而每一级都是一次 IPC。
+    private static let ancestorSearchDepth = 6
+
+    /// 由近及远的元素链：自身 → 逐级 parent（数量有界，AX 树上不做无界遍历）
+    private static func elementChain(from element: AXUIElement, limit: Int) -> [AXUIElement] {
+        var chain = [element]
+        var current = element
+        while chain.count < limit {
+            var parentRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRef) == .success,
+                  let parentRef else { break }
+            // AX 约定：parent 属性必为 AXUIElement
+            let parent = parentRef as! AXUIElement
+            chain.append(parent)
+            current = parent
+        }
+        return chain
+    }
+
+    /// 读某一层级元素的选中文本；空/缺失都返回 nil，让调用方继续往上层找。
+    /// 日志只记层级、role 与错误码，**不记选中文本**（沿用全仓脱敏口径）。
+    private static func selectedText(of element: AXUIElement, depth: Int) -> String? {
+        var textRef: CFTypeRef?
+        let error = AXUIElementCopyAttributeValue(element, kAXSelectedTextAttribute as CFString, &textRef)
+        guard error == .success else {
+            Log.selection.debug("AX 选中文本读取失败（层级 \(depth)，role=\(role(of: element))）：err=\(error.rawValue)")
+            return nil
+        }
+        guard let text = textRef as? String,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return text
+    }
+
+    /// 元素 role（仅用于诊断日志，不含任何用户内容）
+    private static func role(of element: AXUIElement) -> String {
+        var roleRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success,
+              let role = roleRef as? String else { return "unknown" }
+        return role
     }
 
     /// 选区的字符区间（AXValue CFRange）
