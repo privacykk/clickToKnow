@@ -57,6 +57,10 @@ final class ResultPopover: NSObject {
     private var pinnedTopLeft: NSPoint?
     /// 正在按内容重排窗口（区分「程序化 setFrame」与「用户拖动」，避免把自己的布局当成手动位置）
     private var isProgrammaticMove = false
+    /// 输出进行中（查询加载 / 流式增量）：此时点外部**不关闭**，避免长文本翻译写到一半被误触打断。
+    /// 结果落地（`show`）或显式关闭（关闭按钮 / Esc / 自动倒计时）后解除；
+    /// 只在用户主动取消时关闭，不在「换个窗口看一眼」时丢掉正在生成的内容。
+    private var isReceivingOutput = false
 
     /// 弹窗关闭时回调（点击外部 / 超时 / Esc）：AppDelegate 借此取消仍在进行的 LLM 请求，避免白烧 token
     var onClose: (() -> Void)?
@@ -200,6 +204,8 @@ final class ResultPopover: NSObject {
         result: Interpretation? = nil, retry: (() -> Void)? = nil, toggleFavorite: (() -> Bool?)? = nil,
         askEnabled: Bool = false
     ) {
+        // 结果或失败提示落地：输出结束，恢复「点外部即关」的默认行为
+        isReceivingOutput = false
         self.result = result
         self.retry = retry
         self.toggleFavorite = toggleFavorite
@@ -273,6 +279,8 @@ final class ResultPopover: NSObject {
         askButton.isHidden = true
         autoClose.setPinned(false)
         styleAction(pinButton, symbol: "pin", title: "钉住")
+        // 加载态即进入「输出中」：点外部不关，直到结果 / 失败提示落地
+        isReceivingOutput = true
         lastAnchor = mouse
         layoutLoading(at: mouse)
         addDismissMonitor()
@@ -425,6 +433,7 @@ final class ResultPopover: NSObject {
 
     /// 关闭弹窗：清理监视器与倒计时并通知 onClose（幂等）
     func close() {
+        isReceivingOutput = false
         removeDismissMonitor()
         removeKeyMonitor()
         autoClose.invalidate()
@@ -594,19 +603,41 @@ final class ResultPopover: NSObject {
     }
 
     /// 点击弹窗外任意位置即关闭（全局监视；点击弹窗自身与伴随的追问面板不触发）。
-    /// 钉住态（pin）与「追问面板常驻」两种情况下都不关闭。
+    /// 钉住态（pin）、输出进行中、「追问面板常驻」三种情况下都不关闭。
     private func addDismissMonitor() {
         removeDismissMonitor()
         dismissMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown]
         ) { [weak self] _ in
-            guard let self, !self.autoClose.isPinned, !self.companionHoldsOpen() else { return }
-            let loc = NSEvent.mouseLocation
-            let hit = NSWindow.windowNumber(at: loc, belowWindowWithWindowNumber: 0)
-            if hit != self.panel.windowNumber, !self.companionWindowNumbers().contains(hit) {
-                self.close()
-            }
+            guard let self else { return }
+            let hit = NSWindow.windowNumber(
+                at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0
+            )
+            guard Self.shouldDismiss(
+                isPinned: self.autoClose.isPinned,
+                isReceivingOutput: self.isReceivingOutput,
+                companionHoldsOpen: self.companionHoldsOpen(),
+                clickedWindowNumber: hit,
+                panelWindowNumber: self.panel.windowNumber,
+                companionWindowNumbers: self.companionWindowNumbers()
+            ) else { return }
+            self.close()
         }
+    }
+
+    /// 点击外部是否关闭的纯判定（单测直接覆盖，不必真的创建 NSPanel）：
+    /// 钉住 / 输出中 / 伴随窗口常驻都不关；点在弹窗自身或伴随窗口上也不关。
+    nonisolated static func shouldDismiss(
+        isPinned: Bool,
+        isReceivingOutput: Bool,
+        companionHoldsOpen: Bool,
+        clickedWindowNumber: Int,
+        panelWindowNumber: Int,
+        companionWindowNumbers: [Int]
+    ) -> Bool {
+        if isPinned || isReceivingOutput || companionHoldsOpen { return false }
+        return clickedWindowNumber != panelWindowNumber
+            && !companionWindowNumbers.contains(clickedWindowNumber)
     }
 
     /// 移除点击外部监视器

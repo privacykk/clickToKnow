@@ -59,6 +59,7 @@ final class AppConfig {
         static let outputLanguage = "outputLanguage"
         static let customPrompt = "customPrompt"
         static let streamsLLMResults = "streamsLLMResults"
+        static let showsTranslationOriginal = "showsTranslationOriginal"
         static let showsFollowUpPrompt = "showsFollowUpPrompt"
         static let pinsFollowUpPanel = "pinsFollowUpPanel"
         static let followUpShortcuts = "followUpShortcuts"
@@ -602,6 +603,17 @@ final class AppConfig {
             guard newValue != streamsLLMResults else { return }
             defaults.set(newValue, forKey: Key.streamsLLMResults)
             notifyLLMConfigChanged()
+        }
+    }
+
+    /// 翻译结果是否在译文上方显示原文（默认开启；只对长文本 / 文章生效，短词由标题行承担）。
+    /// 纯展示开关：不改请求、不进缓存键与历史，因此刻意不广播（参照 `showsFollowUpPrompt`）——
+    /// 每次查询开始时读取，改完下一次查询即生效，也不会打断正在展示的弹窗。
+    var showsTranslationOriginal: Bool {
+        get { defaults.object(forKey: Key.showsTranslationOriginal) as? Bool ?? true }
+        set {
+            guard newValue != showsTranslationOriginal else { return }
+            defaults.set(newValue, forKey: Key.showsTranslationOriginal)
         }
     }
 

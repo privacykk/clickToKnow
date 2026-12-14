@@ -14,7 +14,7 @@ ClickToKnow 是 macOS 菜单栏划词释义应用：全局快捷键取词（AX �
 
 ```bash
 swift build          # 构建（必须完整 Xcode 工具链，见下）
-swift test           # 全量单测（当前 486 项，含 1 项默认跳过的性能基准）
+swift test           # 全量单测（当前 500 项，含 1 项默认跳过的性能基准）
 ./Scripts/package.sh # 本机打包统一入口，产出 dist/ClickToKnow.app + dmg/zip
 ```
 
@@ -57,6 +57,8 @@ docs/                     本地优化清单与方案（已 gitignore，不入�
 - **翻译模型可与释义模型拆分**（`AppConfig.usesSeparateTranslationModel`，默认关闭）：`ProviderFactory.snapshot(for:from:)` 的 `style` 参数同时决定模板与配置——本次模板是 `.translation` 且开关打开、`translationProfileID` 命中现存配置时，端点 / 模型 / 协议 / 密钥 / 配置指纹改取翻译配置，否则回落生效配置。**`AppDelegate` 必须用 `snapshot(for: styleOverride)` 一次定好「模板 + 模型」**，不得先按释义配置建快照再 `overridingExplanationStyle`（那会把翻译请求发给释义模型）。缓存键 / 历史指纹因含 profileID、apiProtocol、model 天然分键，`promptVersion` / `QueryFingerprint.version` 不升。翻译专用协议（`bilibiliTranslate`）不实现 `FollowUpAsking`，`followUpAvailable` 必须真问 `ProviderFactory.makeFollowUpAsker`——只按 `usesLLM` 判断会露出一个点了没反应的「提问」按钮。
 - **B站免费翻译接口**（`APIProtocol.bilibiliTranslate`）：端点 `<baseURL>/chat/completions`，请求体是官方示例的**单条 user 消息**（无 system 消息）+ `temperature: 0` + `max_tokens: 1024` + `chat_template_kwargs.enable_thinking: false`；翻译指令由模板 / 输出语言 / 自定义提示词生成，上下文前置并标注「不要翻译这部分」；密钥为空**不发** Authorization（免费端点，空 Bearer 会被网关判为无效）；「免密钥」按协议判定（`APIProtocol.isTranslationOnly`），不只靠 baseURL 反查预设，端点改成镜像地址仍算可用。它只会翻译，设置列表标注「仅翻译」；**不要**给它加追问实现。
 - **AX 直读的三级策略**（`AXSelectionReader`）：① 聚焦元素的 `AXSelectedText`；② 读不到就沿祖先链（至多 6 级）找「确实有选中文本」的元素——Safari / Chrome 把网页文本挂在 `AXWebArea` 上，聚焦元素往往只是它的子节点；③ 再退回 `AXSelectedTextMarkerRange` + `AXStringForTextMarkerRange`（WebKit/Blink 的网页选区常只暴露标记范围）。选区矩形同理：优先按字符区间算，否则用 `AXBoundsForTextRange` / `AXBoundsForTextMarkerRange`，都拿不到才退回鼠标抬起点。Chromium 系（Chrome / Edge / Electron）默认**不构建 AX 树**（连 `kAXFocusedUIElement` 都返回 NoValue）：先按需设置 `AXManualAccessibility` / `AXEnhancedUserInterface` 再重试，该开关留在目标进程内、读完不关（反复开关会让每次取词多付一次树重建）。诊断日志只记层级 / role / 错误码，**不记选中文本**。
+- **输出期间点外部不关闭**：`ResultPopover.showLoading` 会把 `isReceivingOutput` 置真、`show` / `close` 置假；点外部判定收敛在 `ResultPopover.shouldDismiss(isPinned:isReceivingOutput:companionHoldsOpen:clickedWindowNumber:panelWindowNumber:companionWindowNumbers:)`（`PopoverDismissPolicyTests` 覆盖）。输出中点别的窗口（鼠标失焦）只会让弹窗留在原处，不会取消流式请求；`Esc` 与关闭按钮仍可主动取消。
+- **翻译长文本的原文/译文对照是纯展示**：`TranslationPresentation` 只对「模板是 `.translation` + 真走 LLM + 原文 ≥ `originalDisplayMinLength`（30）字或含换行」生效；`AppDelegate` 在查询开始时排一次原文块，流式增量只重排译文。历史/缓存/复制都只含译文，`AppConfig.showsTranslationOriginal`（默认开）属纯 UI 开关：不进缓存键、不广播，下一次查询生效。
 - 划词操作条的关闭全集：点按钮 / 点外部 / 任意按键 / 10 秒无操作 / 前台应用切换 / 暂停取词 / 关开关 / LLM 或隐私配置变更 / **任一查询开始或取词失败提示**（`handleSelectedText` 与 `handleSelectionFailure` 入口都会 `close()`，幂等）。它与结果弹窗**互不持有状态**：不暂停、不刷新结果弹窗的阅读倒计时。自动路径**永不触碰剪贴板**（不模拟 ⌘C），键盘选区不触发，任何抑制都静默（debug 日志不含选中文本）。
 
 ### 提示词与指纹

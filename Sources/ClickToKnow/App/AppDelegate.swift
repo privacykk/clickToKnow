@@ -377,6 +377,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // （否则先按释义配置建快照再覆写模板，翻译请求会发错模型）
         let snapshot = ProviderFactory.snapshot(for: styleOverride)
         let requestContext = snapshot.contextForRequest(context)
+        // 翻译长文本对照：本次确实是 LLM 翻译、开关打开、原文够长时才在译文上方补原文。
+        // 原文块只排一次；流式增量只重排译文，长文章不会每个增量都复制一大段属性字符串。
+        let showsOriginal = TranslationPresentation.showsOriginal(
+            enabled: AppConfig.shared.showsTranslationOriginal,
+            style: snapshot.explanationStyle,
+            usesLLM: snapshot.usesLLM,
+            original: text
+        )
+        let originalBlock = showsOriginal ? TranslationPresentation.originalBlock(text) : nil
+        // 译文正文统一走这里：有原文块就上下对照，没有就保持原样
+        let displayTranslation: (String) -> NSAttributedString = { body in
+            let translation = MarkdownRenderer.render(body)
+            guard let originalBlock else { return translation }
+            return TranslationPresentation.compose(originalBlock: originalBlock, translation: translation)
+        }
         let retry: () -> Void = { [weak self] in
             // 「重新查询」绕过两层缓存：内存缓存与本地历史都不看一眼，直接请求；
             // 模板覆写必须一并带上，否则重查翻译会退回用户配置的释义模板
@@ -414,7 +429,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !bypassCache, let cached = cache.get(cacheKey) {
             guard querySession.isCurrent(requestID) else { return }
             let historyID = recordHistory(cached, snapshot: snapshot, fingerprint: fingerprint)
-            show(cached, at: location, historyID: historyID, retry: retry)
+            show(cached, display: displayTranslation(cached.content),
+                 at: location, historyID: historyID, retry: retry)
             return
         }
         // 内存缓存未命中：看本地历史里是否有条件完全一致的释义（关闭保存历史时一并停用）
@@ -426,7 +442,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard querySession.isCurrent(requestID) else { return }
             currentReuseSourceID = entry.id
             showReused(entry, interpretation: Interpretation(term: entry.term, content: entry.content, source: source),
-                       at: location, retry: retry)
+                       originalBlock: originalBlock, at: location, retry: retry)
             return
         }
 
@@ -446,7 +462,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // 否则悬停暂停每分钟都会被覆盖
                     let coalescer = StreamingCoalescer { [weak self] partial in
                         guard let self, self.querySession.isCurrent(requestID) else { return }
-                        self.popover?.updateContent(MarkdownRenderer.render(partial))
+                        self.popover?.updateContent(displayTranslation(partial))
                     }
                     result = try await streaming.interpretStreaming(text, context: requestContext) { partial in
                         guard let self, self.querySession.isCurrent(requestID) else { return }
@@ -459,7 +475,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self, self.querySession.isCurrent(requestID) else { return } // 已被新查询/关闭取代
                 self.cache.put(cacheKey, result)
                 let historyID = self.recordHistory(result, snapshot: snapshot, fingerprint: fingerprint)
-                self.show(result, at: location, historyID: historyID, retry: retry)
+                self.show(result, display: displayTranslation(result.content),
+                          at: location, historyID: historyID, retry: retry)
             } catch is CancellationError {
                 // 弹窗已关闭或已被新查询取代：静默丢弃，不展示错误
             } catch {
@@ -491,23 +508,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 展示来自本地历史的释义：标注来源与时间，不再追加重复记录。
     /// 「重新查询」按钮走 bypassCache，会真正重新查询。
     private func showReused(
-        _ entry: HistoryEntry, interpretation: Interpretation, at location: NSPoint, retry: @escaping () -> Void
+        _ entry: HistoryEntry, interpretation: Interpretation, originalBlock: NSAttributedString?,
+        at location: NSPoint, retry: @escaping () -> Void
     ) {
         // 复用的历史条目就是这次追问的挂靠词条：追问继续归到同一条记录下
         pendingFollowUp?.threadID = entry.id
         let stamp = entry.date.formatted(date: .abbreviated, time: .shortened)
-        let body = "_来自本地历史（\(stamp)）_\n\n" + interpretation.content
+        let note = "_来自本地历史（\(stamp)）_"
+        // 历史里只存译文：开了原文对照时用当前选区补回原文，来源提示仍置顶
+        let display: NSAttributedString
+        if let originalBlock {
+            display = TranslationPresentation.compose(
+                originalBlock: originalBlock,
+                translation: MarkdownRenderer.render(interpretation.content),
+                prefix: MarkdownRenderer.render(note)
+            )
+        } else {
+            display = MarkdownRenderer.render(note + "\n\n" + interpretation.content)
+        }
         popover?.show(
-            MarkdownRenderer.render(body), at: location, result: interpretation, retry: retry,
+            display, at: location, result: interpretation, retry: retry,
             toggleFavorite: { HistoryStore.shared.toggleFavorite(id: entry.id) },
             askEnabled: followUpAvailable
         )
     }
 
+    /// 展示结果：`display` 已按「原文 / 译文对照」规则排好；
+    /// 复制与朗读仍读 `result`（只含译文内容），历史也只在 `recordHistory` 里存译文。
     private func show(
-        _ result: Interpretation, at location: NSPoint, historyID: HistoryEntry.ID?, retry: @escaping () -> Void
+        _ result: Interpretation, display: NSAttributedString, at location: NSPoint,
+        historyID: HistoryEntry.ID?, retry: @escaping () -> Void
     ) {
-        popover?.show(MarkdownRenderer.render(result.content), at: location, result: result, retry: retry,
+        popover?.show(display, at: location, result: result, retry: retry,
                       toggleFavorite: historyID.map { id in { HistoryStore.shared.toggleFavorite(id: id) } },
                       askEnabled: followUpAvailable)
     }

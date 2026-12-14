@@ -21,6 +21,8 @@ struct LLMSettingsTabView: View {
     /// 追问快捷提示词摘要（弹窗保存后从 AppConfig 重新拉取）
     @State private var followUpShortcuts = AppConfig.shared.followUpShortcuts
     @State private var followUpEditorPresented = false
+    /// 翻译长文本是否在译文上方显示原文（默认开启；纯展示开关，不广播）
+    @State private var showsTranslationOriginal = AppConfig.shared.showsTranslationOriginal
     /// 翻译是否使用独立模型（默认关闭 = 与释义共用）；开启后下方选择具体配置
     @State private var usesSeparateTranslationModel = AppConfig.shared.usesSeparateTranslationModel
     /// 独立翻译模型选中的配置 id（nil = 跟随释义模型）
@@ -80,6 +82,14 @@ struct LLMSettingsTabView: View {
                     }
                 }
                 .help("「跟随模板」沿用模板自身的语言规则；显式语言对翻译模板是目标语言。")
+                Toggle(
+                    "翻译时显示原文",
+                    isOn: persisted($showsTranslationOriginal) {
+                        AppConfig.shared.showsTranslationOriginal = $0
+                    }
+                )
+                .help("开启后，翻译较长内容（≥\(TranslationPresentation.originalDisplayMinLength) 字或含换行）时，"
+                      + "弹窗上方显示原文、下方显示译文，便于长文对照；短词翻译由标题行显示原文，不再重复。")
                 HStack {
                     VStack(alignment: .leading, spacing: CTKSpacing.xs) {
                         Text("自定义提示词")
@@ -572,6 +582,7 @@ struct LLMSettingsTabView: View {
         followUpShortcuts = AppConfig.shared.followUpShortcuts
         usesSeparateTranslationModel = AppConfig.shared.usesSeparateTranslationModel
         translationProfileID = AppConfig.shared.translationProfileID
+        showsTranslationOriginal = AppConfig.shared.showsTranslationOriginal
     }
 
     /// 把本地 @State 与 AppConfig 写入口接成一个 Binding：选值即持久化，
