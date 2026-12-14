@@ -231,4 +231,18 @@ T4（弹窗，无配置依赖，可与 T3 并行）─────────�
 | T7 单测 | ✅ 完成 | 3 个新文件共 39 项；全量 `swift test` **452 项通过**（此前 413 + 39；1 项性能基准默认跳过） |
 | T8 收尾 | ⏳ 部分完成 | `swift build` 新增/修改文件 0 警告（仅既有 `KeychainSecretStore` 弃用告警）；`ARCHS=arm64 ./Scripts/package.sh` 产出签名 zip + DMG（`dist/ClickToKnow-0.2.1-20261214-102528.{zip,dmg}`，本机固定签名身份，DMG 校验通过），并已覆盖安装到 `/Applications/ClickToKnow.app`；README / AGENTS / 本站文档 / 本地 backlog 已同步；**11 条手动验收待用户 GUI 实机执行** |
 
+### 验收期修复（2026-12-14，实机反馈驱动）
+
+用户在实机验收第 2 条时反馈「划词后没有弹窗展示」。调试结论：触发引擎无问题，`AXSelectionReader` 只读「聚焦元素」的 `AXSelectedText`，而 Safari / Chrome 把网页选区挂在 `AXWebArea` / 文本标记范围上（快捷键路径之所以正常，是因为读失败后会静默回退模拟 ⌘C，划词路径按 R2.3 不碰剪贴板）。
+
+修复（`Sources/ClickToKnow/Selection/AXSelectionReader.swift`，主路径同时受益）：
+
+1. 聚焦元素读不到文本时沿祖先链（≤6 级）找有选中文本的元素，区间/矩形/上下文同源解析；
+2. 退回 `AXSelectedTextMarkerRange` + `AXStringForTextMarkerRange`（Safari 实测走这条）；
+3. Chromium 系先按需请求开启辅助功能（`AXManualAccessibility` / `AXEnhancedUserInterface`）再重试；
+4. 选区矩形补 `AXBoundsForTextMarkerRange` 兜底（Chrome 无 `AXSelectedTextRange`）；
+5. 逐层诊断日志（层级 / role / 错误码，不含选中文本）。
+
+回归：`swift build` 0 新增警告 + `swift test` 452 项通过；已重新打包覆盖安装。实机确认：Safari 划词出操作条且贴选区；Chrome 划词出操作条。
+
 **剩余待办（需要用户实机执行）**：打开 `/Applications/ClickToKnow.app`（安装时已退出旧实例），按 T8 的 11 条清单验收；本次覆盖安装后钥匙串 API 密钥可能需再「始终允许」一次（自签名证书机制的已知限制）。验收未过项按任务要求回写对应任务修复后重跑。
