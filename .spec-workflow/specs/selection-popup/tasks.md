@@ -243,6 +243,6 @@ T4（弹窗，无配置依赖，可与 T3 并行）─────────�
 4. 选区矩形补 `AXBoundsForTextMarkerRange` 兜底（Chrome 无 `AXSelectedTextRange`）；
 5. 逐层诊断日志（层级 / role / 错误码，不含选中文本）。
 
-回归：`swift build` 0 新增警告 + `swift test` 452 项通过；已重新打包覆盖安装。实机确认：Safari 划词出操作条且贴选区；Chrome 划词出操作条。
+回归：`swift build` 0 新增警告 + `swift test` 452 项通过；已重新打包覆盖安装。实机确认：Safari 与 Chrome 划词都出操作条且贴选区（Chrome 的矩形来自文本标记范围）。
 
 **剩余待办（需要用户实机执行）**：打开 `/Applications/ClickToKnow.app`（安装时已退出旧实例），按 T8 的 11 条清单验收；本次覆盖安装后钥匙串 API 密钥可能需再「始终允许」一次（自签名证书机制的已知限制）。验收未过项按任务要求回写对应任务修复后重跑。
