@@ -14,7 +14,7 @@ ClickToKnow 是 macOS 菜单栏划词释义应用：全局快捷键取词（AX �
 
 ```bash
 swift build          # 构建（必须完整 Xcode 工具链，见下）
-swift test           # 全量单测（当前 500 项，含 1 项默认跳过的性能基准）
+swift test           # 全量单测（当前 504 项，含 1 项默认跳过的性能基准）
 ./Scripts/package.sh # 本机打包统一入口，产出 dist/ClickToKnow.app + dmg/zip
 ```
 
@@ -73,6 +73,7 @@ docs/                     本地优化清单与方案（已 gitignore，不入�
 - 列表按线程归组：`HistoryListing` 一次派生出 `Thread` / `sections.threads` / `visibleThreads(collapsedDays:)`，**UI 一律遍历线程而非记录**；关键词筛选与收藏判定都以整组为单位（任一记录命中即整组可见），否则会读到半截对话。
 - 旧的追问数据没有 `threadID`，归组靠 `FollowUpPrompt.historySubject(in:)` 解析正文标记 + 同名词条 / 摘要「…」前缀匹配兜底（`HistoryListing.legacyParent`）；根记录缺失时仍以 `root == nil` 的线程成组展示，标题从标记恢复。
 - 删除词条必须**级联删除其追问**（`HistoryStore.remove(id:)`），`HistoryListing.visible` 的逐条口径只用于导出与计数，两者不能混用。
+- **长文本词条在详情页不当标题**：`HistoryListing.Thread.hasLongTitle`（含换行或 > 80 字）为真时，标题只显示 `compactTitle`（首行非空、空白压缩、最多 80 字 + …，列表行同样用它）；完整原文放进详情页「原文」块，默认 `lineLimit(4)`，可展开 / 收起（`expandedOriginalThreads` 按记录 id 记忆）并支持「复制原文」。否则整段原文按 `title2.bold()` 渲染会把详情页上半屏撑满、动作按钮与元信息被挤到中部（实机截图反馈）。
 
 ### 配置与状态
 - `AppConfig` 任何写配置的入口（setter / 密钥读写 / profile 增删）都必须发 `llmConfigChangedNotification`：AppDelegate 据此清内存缓存，AppStatusModel 据此刷新。漏发 = 跨页状态过期 + 旧缓存串味。**唯一例外**是不改变释义内容、也不进缓存键的纯 UI 开关（`showsFollowUpPrompt` / `followUpShortcuts` / `pinsFollowUpPanel`）：它们刻意不广播，否则 AppDelegate 会清缓存并关掉正在展示的弹窗。`showsDockIcon`（程序坞图标显隐）同属这类纯 UI 开关，但额外发一条**专用**广播 `dockIconVisibilityChangedNotification`，AppDelegate 只据此切激活策略（`.regular` ↔ `.accessory`），不碰查询会话与缓存。划词弹窗的两条键同理：`selectionPopupEnabled` 只在值变化时发专用广播 `selectionPopupSettingsChangedNotification`（AppDelegate 据此装卸鼠标监听并收起操作条，**不发** llmConfigChanged），`selectionPopupMinLength` 属纯行为开关，**不广播**（触发器每次判定实时读取，读侧按 `1...20` 收敛）。翻译模型两条键（`usesSeparateTranslationModel` / `translationProfileID`）**不是纯 UI 开关**：它们决定翻译实际发往哪个端点 / 模型，会改变释义内容，setter 值变化即发 `llmConfigChangedNotification`。删除配置要清掉指向它的 `translationProfileID`；编辑导致端点主机变化（生成新 UUID）时要把 `translationProfileID` 重映射到 replacement，否则选中项悬空、设置页显示一个不存在的选择。

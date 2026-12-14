@@ -34,6 +34,35 @@ struct HistoryListing {
         var primaryEntry: HistoryEntry? { root ?? rounds.first }
         /// 收藏按钮的作用对象：有词条时收藏词条，否则收藏第一条追问
         var favoriteTarget: HistoryEntry? { primaryEntry }
+
+        /// 标题是否属于「长文本」：翻译长文 / 整段选中时，词条名本身就是一大段原文，
+        /// 详情页不能再按标题字号整段渲染——否则上半屏被标题撑满，动作按钮与元信息被挤到中部。
+        var hasLongTitle: Bool { Self.isLongTitle(title) }
+        /// 长文本标题的首行预览（连续空白压成单空格，超过阈值截断加省略号）
+        var compactTitle: String { Self.compactTitle(title) }
+
+        /// 「长文本」字数阈值：单行超过 80 字、或含换行（段落 / 文章）都按长文本处理。
+        /// 阈值取得比弹窗原文对照（30 字）宽：这里的目的是「别把整段话当标题」，
+        /// 而不是「是否值得做上下对照」，几十字的标题仍属正常词条名。
+        static let longTitleThreshold = 80
+
+        static func isLongTitle(_ title: String) -> Bool {
+            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return false }
+            return trimmed.contains(where: \.isNewline) || trimmed.count > longTitleThreshold
+        }
+
+        static func compactTitle(_ title: String) -> String {
+            let firstLine = title
+                .split(whereSeparator: \.isNewline)
+                .first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                .map(String.init) ?? title
+            let collapsed = firstLine
+                .split(whereSeparator: \.isWhitespace)
+                .joined(separator: " ")
+            guard collapsed.count > longTitleThreshold else { return collapsed }
+            return String(collapsed.prefix(longTitleThreshold)) + "…"
+        }
     }
 
     /// 按日分组（新 → 旧，分组标题为 今天 / 昨天 / 具体日期）

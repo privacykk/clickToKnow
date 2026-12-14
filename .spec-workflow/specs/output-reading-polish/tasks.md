@@ -12,6 +12,8 @@
 | T4 | `App/AppDelegate.swift` | 查询开始时算一次原文块；缓存命中 / 流式 / 最终结果 / 历史复用四条路径接入 |
 | T5 | `UI/Settings/LLMSettingsTabView.swift` | 释义偏好新增「翻译时显示原文」开关与说明 |
 | T6 | `Tests/ClickToKnowTests/PopoverDismissPolicyTests.swift`、`TranslationPresentationTests.swift`（新增） | 纯判定与展示规则单测 |
+| T8 | `UI/History/HistoryListing.swift`、`UI/History/HistoryView.swift` | 长文本词条：紧凑标题 + 可折叠原文块 + 复制原文 |
+| T9 | `Tests/ClickToKnowTests/HistoryListingTests.swift` | 长文本标题规则的单测 |
 | T7 | `README.md`、`AGENTS.md`、`docs/optimization-backlog.md`、本目录 | 文档收尾 |
 
 **零改动清单：** `InterpretationCache` / `QueryFingerprint`（不进键、不升版本）、`HistoryStore`（仍只存译文）、Provider 层（不新增请求参数）、`MarkdownRenderer` / `MarkdownDocument`（只被复用，不改语义）。
@@ -41,7 +43,9 @@ TranslationPresentation.originalDisplayMinLength = 30   // 或含换行
 4. **T4**：`AppDelegate.handleSelectedText` 查询开始时算一次 `showsOriginal` / `originalBlock`，后续缓存命中、流式增量、最终结果与历史复用共用；`show` 改为接收已排版的 `display`，复制 / 朗读仍读 `result`（只含译文）。
 5. **T5**：释义偏好「输出语言」下方新增开关，帮助文案说明门槛与「短词由标题行承担」。
 6. **T6**：`PopoverDismissPolicyTests`（6 项）与 `TranslationPresentationTests`（含配置键 3 项，共 8 项），全量 `swift test` **500 项通过**（1 项性能基准默认跳过）。
-7. **T7**：README / AGENTS / 本地清单 / 本目录同步；重新打包覆盖安装。
+7. **T8**：`HistoryListing.Thread` 新增 `hasLongTitle`（含换行或 > 80 字）/ `compactTitle`（首行、空白压缩、80 字 + …）；历史详情标题与列表行标题改用紧凑预览，长文本完整原文收进「原文」块（默认 `lineLimit(4)`、展开状态按记录 id 记忆、可「复制原文」）；删除提示也用紧凑标题。
+8. **T9**：`HistoryListingTests` 新增 4 项（短标题/80 字边界、超长单行压缩与省略号、多行取首行、Thread 派生属性）。全量 `swift test` **504 项通过**（1 项性能基准默认跳过）。
+9. **T7**：README / AGENTS / 本地清单 / 本目录同步；重新打包覆盖安装。
 
 ## 实机验收清单
 

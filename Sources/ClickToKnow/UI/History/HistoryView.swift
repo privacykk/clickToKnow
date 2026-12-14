@@ -53,6 +53,8 @@ struct HistoryView: View {
     @State private var collapsedDays: Set<Date> = []
     /// 悬停中的分组标题：驱动色带提亮与小手光标
     @State private var hoveredHeader: Date?
+    /// 详情页里已展开原文的长文本记录（默认折叠，避免整段原文把译文挤到屏幕外）
+    @State private var expandedOriginalThreads: Set<HistoryEntry.ID> = []
     /// 侧栏显隐自管：不依赖原生开关的隐式状态，折叠后工具栏按钮保证能再展开
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
@@ -471,7 +473,8 @@ struct HistoryView: View {
             }
             VStack(alignment: .leading, spacing: CTKSpacing.xs) {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    Text(thread.title)
+                    // 长文本词条在列表里同样只取首行预览，保证截断处带省略号而不是被换行硬切
+                    Text(thread.hasLongTitle ? thread.compactTitle : thread.title)
                         .font(.system(size: 13, weight: .semibold))
                         .lineLimit(1)
                     if thread.isFavorite {
@@ -651,8 +654,12 @@ struct HistoryView: View {
             VStack(alignment: .leading, spacing: CTKSpacing.xl) {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: CTKSpacing.m) {
-                        Text(thread.title)
+                        // 长文本词条只显示首行预览：整段原文交给下方可折叠的「原文」块，
+                        // 否则标题字号会把详情页上半屏撑满、按钮与元信息被挤到中部
+                        Text(thread.hasLongTitle ? thread.compactTitle : thread.title)
                             .font(.title2.bold())
+                            .lineLimit(thread.hasLongTitle ? 2 : nil)
+                            .truncationMode(.tail)
                             .textSelection(.enabled)
                         Button {
                             toggleFavorite(thread)
@@ -700,6 +707,12 @@ struct HistoryView: View {
                             )
                         }
                     }
+                }
+
+                // 长文本词条（翻译长文 / 整段选中）：原文默认折叠 4 行，完整内容可展开或复制；
+                // 不折叠的话整段原文会把下方的译文推到屏幕外，详情页读起来像在翻原文。
+                if let root = thread.root, thread.hasLongTitle {
+                    originalSection(text: root.term, threadID: thread.id)
                 }
 
                 // 释义正文落在浅色卡片里，与窗口底色拉开层次，长文阅读更聚焦。
@@ -790,6 +803,69 @@ struct HistoryView: View {
         .contextMenu {
             Button("复制回答") { copyAnswer(round) }
         }
+    }
+
+    /// 长文本词条的原文块：默认折叠 4 行（可展开 / 收起），并支持整体复制。
+    /// 展开状态按记录 id 记忆，切到别的记录再切回来仍然保持。
+    private func originalSection(text: String, threadID: HistoryEntry.ID) -> some View {
+        let expanded = expandedOriginalThreads.contains(threadID)
+        return VStack(alignment: .leading, spacing: CTKSpacing.m) {
+            HStack(spacing: CTKSpacing.l) {
+                Text("原文")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                Button {
+                    copyOriginal(text)
+                } label: {
+                    HStack(spacing: CTKSpacing.xs) {
+                        Image(systemName: "doc.on.doc").font(.caption)
+                        Text("复制原文").font(.caption)
+                    }
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("复制完整原文到剪贴板")
+                Button {
+                    toggleOriginalExpansion(threadID)
+                } label: {
+                    HStack(spacing: CTKSpacing.xs) {
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption)
+                        Text(expanded ? "收起原文" : "展开原文").font(.caption)
+                    }
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.accentColor)
+            }
+            Text(text)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .lineLimit(expanded ? nil : 4)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: CTKRadius.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: CTKRadius.card)
+                .strokeBorder(Color.primary.opacity(0.06))
+        )
+    }
+
+    private func toggleOriginalExpansion(_ threadID: HistoryEntry.ID) {
+        if expandedOriginalThreads.contains(threadID) {
+            expandedOriginalThreads.remove(threadID)
+        } else {
+            expandedOriginalThreads.insert(threadID)
+        }
+    }
+
+    /// 复制长文本词条的原文：不受折叠状态影响，始终复制完整内容
+    private func copyOriginal(_ text: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        showNotice("已复制原文")
     }
 
     /// 元信息胶囊（来源 / 时间）：浅底 + 同色细描边
@@ -1010,7 +1086,8 @@ struct HistoryView: View {
     private func delete(_ thread: HistoryListing.Thread) {
         HistoryStore.shared.remove(id: thread.id)
         let suffix = thread.hasRounds ? "及 \(thread.rounds.count) 轮追问" : ""
-        showNotice("已删除「\(thread.title)」\(suffix)")
+        let title = thread.hasLongTitle ? thread.compactTitle : thread.title
+        showNotice("已删除「\(title)」\(suffix)")
     }
 
     /// 删除单轮追问（词条本身保留）
