@@ -150,6 +150,17 @@ struct StatusTabView: View {
                             .neutralActionStyle()
                     }
                 }
+                // 划词弹窗是另一条取词入口，与热键同组展示（R1.6）。
+                // 值读 AppConfig，但整个 body 依赖 statusModel 的 @Published（1s 轮询与配置通知都会发布），
+                // 所以开关一改，回到本页最多 1s 就会重绘；不新增 AppStatusModel 字段。
+                LabeledContent("划词弹窗") {
+                    HStack(spacing: 10) {
+                        Text(AppConfig.shared.selectionPopupEnabled ? "已开启" : "已关闭")
+                            .foregroundStyle(AppConfig.shared.selectionPopupEnabled ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                        Button("去设置") { selection = .selectionPopup }
+                            .neutralActionStyle()
+                    }
+                }
             }
 
             Section("释义") {

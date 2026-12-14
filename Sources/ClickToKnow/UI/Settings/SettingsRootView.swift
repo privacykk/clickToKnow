@@ -4,6 +4,7 @@ import SwiftUI
 enum SettingsTab: Hashable {
     case status
     case llm
+    case selectionPopup
     case hotKey
     case privacy
 }
@@ -22,6 +23,11 @@ struct SettingsRootView: View {
             LLMSettingsTabView()
                 .tabItem { Label("大模型", systemImage: "sparkles") }
                 .tag(SettingsTab.llm)
+            // 划词弹窗紧跟「大模型」：它与快捷键是同一类「换一种取词入口」的开关，
+            // 且两者共用查询链路与释义来源，放在释义来源配置之后、取词入口（快捷键）之前最合阅读顺序
+            SelectionPopupTabView()
+                .tabItem { Label("划词", systemImage: "textformat.abc") }
+                .tag(SettingsTab.selectionPopup)
             HotKeyTabView()
                 .tabItem { Label("快捷键", systemImage: "command") }
                 .tag(SettingsTab.hotKey)
