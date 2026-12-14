@@ -14,7 +14,7 @@ ClickToKnow 是 macOS 菜单栏划词释义应用：全局快捷键取词（AX �
 
 ```bash
 swift build          # 构建（必须完整 Xcode 工具链，见下）
-swift test           # 全量单测（当前 413 项，含 1 项默认跳过的性能基准）
+swift test           # 全量单测（当前 452 项，含 1 项默认跳过的性能基准）
 ./Scripts/package.sh # 本机打包统一入口，产出 dist/ClickToKnow.app + dmg/zip
 ```
 
@@ -29,11 +29,11 @@ swift test           # 全量单测（当前 413 项，含 1 项默认跳过的�
 ```
 Sources/ClickToKnow/
 ├── App/            AppDelegate（查询编排）/ 菜单栏 / 设置窗口壳 / 系统设置直达
-├── Selection/      全局快捷键（Carbon）+ AX 直读 + ⌘C 抓词事务 + 剪贴板保护
+├── Selection/      全局快捷键（Carbon）+ AX 直读 + ⌘C 抓词事务 + 剪贴板保护 + 划词触发引擎（SelectionPopupMonitor）
 ├── Interpretation/ 提示词合成 + 四种 API 协议 Provider（释义 / 追问）+ 查询快照/缓存/指纹 + 连接测试
-├── Config/         AppConfig（UserDefaults 多配置、追问开关与快捷词）/ 钥匙串密钥存储 / 供应商预设 / 日志
+├── Config/         AppConfig（UserDefaults 多配置、追问开关与快捷词、划词开关与最小字数）/ 钥匙串密钥存储 / 供应商预设 / 日志
 ├── Status/         AppStatusModel 状态聚合 + 辅助功能授权三态 + 历史存储（SQLite）
-└── UI/             悬浮窗 ResultPopover / 追问面板 FollowUpPanel / Markdown 渲染 / 设置中心 / 历史窗口
+└── UI/             悬浮窗 ResultPopover / 划词操作条 SelectionPopupPanel / 追问面板 FollowUpPanel / Markdown 渲染 / 设置中心 / 历史窗口
 Tests/ClickToKnowTests/   全部单测（网络 mock、密钥替身、独立 defaults suite）
 Scripts/                  打包 / 建签名证书 / 卸载
 docs/                     本地优化清单与方案（已 gitignore，不入库）
@@ -53,6 +53,8 @@ docs/                     本地优化清单与方案（已 gitignore，不入�
 - 「追问面板常驻」开关（`AppConfig.pinsFollowUpPanel`，默认开启）打开时，点外部**两个窗口都不关**：只让追问面板忽略外部点击没有用——点外部会先关释义弹窗，`invalidateCurrentQuery` 随即把追问面板连带关掉。两个判定入口（`FollowUpPanel.pinsOnOutsideClick` / `ResultPopover.companionHoldsOpen`）都用闭包实时读配置，属于纯 UI 开关：不广播、不进缓存键。
 - 追问面板的拖动入口固定为「标题区 `HeaderView` + 卡片空白」：`borderless + nonactivating` 面板没有标题栏，`HeaderView` 覆写 `hitTest` 才不会被 `NSTextField` 吞掉按下事件；输入区必须反向禁止背景拖动（点击聚焦输入框）。拖动后靠 `pinnedTopLeft` 钉住顶边，流式内容变高只向下长。
 - 对话区自动跟随以 `ChatTranscriptView.sticksToBottom` 为准（监听 clipView `boundsDidChangeNotification`，距底 ≤ 24pt 即贴底）：流式增量调用不带参数的 `scrollToBottom()`，用户翻看上一轮时不被拽回；只有新提问 / 新回答块才 `scrollToBottom(force: true)`。`render` 与 `scrollToBottom` 必须成对调用——内容变高本身不触发滚动通知，`sticksToBottom` 只在滚动时重判。
+- **划词弹窗是第二条取词入口，不是第二条查询路径**：`SelectionPopupMonitor`（鼠标 down/drag/up 序列 → 200ms 防抖 → 代际校验 → 五重抑制 → AX 直读 → 展示前复核）只负责「什么时候取词」，`SelectionPopupPanel`（无边框 nonactivating 胶囊、纯 AppKit 手排）只负责「把动作按钮画出来」，查询一律回到 `handleSelectedText(_:at:context:bypassCache:styleOverride:)`。`styleOverride` 只经 `QuerySnapshot.overridingExplanationStyle(_:)` 覆写模板一个维度（不重推 `usesLLM` / `sendsContext`、不改持久化设置），`promptVersion` / `QueryFingerprint.version` 不升（R6.5）。「翻译」在 `usesLLM == false` 时**不回落系统词典**、不写缓存与历史，只给引导 + 重新查询。
+- 划词操作条的关闭全集：点按钮 / 点外部 / 任意按键 / 10 秒无操作 / 前台应用切换 / 暂停取词 / 关开关 / LLM 或隐私配置变更 / **任一查询开始或取词失败提示**（`handleSelectedText` 与 `handleSelectionFailure` 入口都会 `close()`，幂等）。它与结果弹窗**互不持有状态**：不暂停、不刷新结果弹窗的阅读倒计时。自动路径**永不触碰剪贴板**（不模拟 ⌘C），键盘选区不触发，任何抑制都静默（debug 日志不含选中文本）。
 
 ### 提示词与指纹
 - 系统提示词合成单点收敛在 `ExplanationStyle.systemPrompt(outputLanguage:customPrompt:)`，四种协议统一经 `LLMEndpointConfig.systemPrompt` 取用。自定义提示词是**附加要求**，不替换模板。
@@ -68,7 +70,7 @@ docs/                     本地优化清单与方案（已 gitignore，不入�
 - 删除词条必须**级联删除其追问**（`HistoryStore.remove(id:)`），`HistoryListing.visible` 的逐条口径只用于导出与计数，两者不能混用。
 
 ### 配置与状态
-- `AppConfig` 任何写配置的入口（setter / 密钥读写 / profile 增删）都必须发 `llmConfigChangedNotification`：AppDelegate 据此清内存缓存，AppStatusModel 据此刷新。漏发 = 跨页状态过期 + 旧缓存串味。**唯一例外**是不改变释义内容、也不进缓存键的纯 UI 开关（`showsFollowUpPrompt` / `followUpShortcuts` / `pinsFollowUpPanel`）：它们刻意不广播，否则 AppDelegate 会清缓存并关掉正在展示的弹窗。`showsDockIcon`（程序坞图标显隐）同属这类纯 UI 开关，但额外发一条**专用**广播 `dockIconVisibilityChangedNotification`，AppDelegate 只据此切激活策略（`.regular` ↔ `.accessory`），不碰查询会话与缓存。
+- `AppConfig` 任何写配置的入口（setter / 密钥读写 / profile 增删）都必须发 `llmConfigChangedNotification`：AppDelegate 据此清内存缓存，AppStatusModel 据此刷新。漏发 = 跨页状态过期 + 旧缓存串味。**唯一例外**是不改变释义内容、也不进缓存键的纯 UI 开关（`showsFollowUpPrompt` / `followUpShortcuts` / `pinsFollowUpPanel`）：它们刻意不广播，否则 AppDelegate 会清缓存并关掉正在展示的弹窗。`showsDockIcon`（程序坞图标显隐）同属这类纯 UI 开关，但额外发一条**专用**广播 `dockIconVisibilityChangedNotification`，AppDelegate 只据此切激活策略（`.regular` ↔ `.accessory`），不碰查询会话与缓存。划词弹窗的两条键同理：`selectionPopupEnabled` 只在值变化时发专用广播 `selectionPopupSettingsChangedNotification`（AppDelegate 据此装卸鼠标监听并收起操作条，**不发** llmConfigChanged），`selectionPopupMinLength` 属纯行为开关，**不广播**（触发器每次判定实时读取，读侧按 `1...20` 收敛）。
 - LLM 可用性判定唯一口径是 `AppConfig.LLMStatus` 三态（notConfigured / missingKey / ready），任何页面不得自行用布尔值重新推断。
 - 密钥读取优先级：环境变量 → 本次运行 → 按 profile 的钥匙串条目 → 已归属的遗留明文。密钥按 profile 隔离写入（`setAPIKey(_:for:)`）。
 
