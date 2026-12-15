@@ -2,14 +2,22 @@ import Foundation
 
 /// 各协议 Provider 共用的支撑件：session 工厂、网络错误翻译、系统提示词、响应清洗。
 enum LLMProviderSupport {
-    /// 自建 session 而非复用 URLSession.shared：shared 默认超时 60s，
-    /// 卡住时悬浮窗会长时间无响应；这里把请求超时压到 20s。
-    static func makeSession() -> URLSession {
+    /// 全进程共享的 session：各 Provider / Fetcher 的 `session:` 默认参数都拿它。
+    ///
+    /// 每次查询新建 session 意味着每次都要重做 TCP + TLS 握手；划词是「高频、短请求」场景，
+    /// 握手开销比请求本身还显眼，只有共享 session 才能让连接（HTTP/2 多路复用）真正复用起来。
+    /// 仍用 ephemeral 配置而不是 `URLSession.shared`：后者默认超时 60s，
+    /// 卡住时悬浮窗会长时间无响应；这里把请求超时压到 20s、资源超时压到 45s。
+    static let shared: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 20
         configuration.timeoutIntervalForResource = 45
         return URLSession(configuration: configuration)
-    }
+    }()
+
+    /// 兼容既有调用点（6 处 Provider / Fetcher 的默认参数）：现在返回共享 session，签名与调用点都不用改；
+    /// 测试仍可经各自的 `init(session:)` 注入自定义 session（挂 `MockURLProtocol` 的那个不受影响）。
+    static func makeSession() -> URLSession { shared }
 
     /// 密钥清洗：剥掉全部空白字符（含换行/Tab）。URLRequest 的 header 值一旦含换行，
     /// CFNetwork 会静默丢弃整个 Authorization 头（服务器侧表现为「没传 key」的 401），
@@ -72,6 +80,38 @@ enum LLMProviderSupport {
         let extracted = extractedMessage(from: body) ?? body
         let cleaned = sanitizeDetail(extracted, limit: limit)
         return cleaned.isEmpty ? "HTTP \(status)" : "HTTP \(status) \(cleaned)"
+    }
+
+    /// 探测 SSE `data:` 帧是否携带服务端错误载荷（`{"error": …}`），命中则给出可展示的摘要。
+    ///
+    /// SSE 的错误帧没有 HTTP 状态码可报（流本身已是 2xx），也没有 `choices` 字段——
+    /// 交给增量块解码器只会被 `try?` 静默跳过，最终退化成空 `badResponse`，用户看不到服务端到底报了什么。
+    /// 因此单独探测 error 对象，摘要复用同一套脱敏流程（打码凭证、去标签、限长）。
+    /// 返回 nil 表示这不是错误帧，调用方继续原有解析。
+    static func streamErrorDetail(from payload: String, limit: Int = serverDetailLimit) -> String? {
+        // 字面量快筛：正常增量帧几乎不会带 "error" 字样，避免每帧都多解一次 JSON；
+        // 快筛命中后仍以结构化判定为准，正文里恰好提到 error 的帧不会被误判
+        guard payload.contains("\"error\""),
+              let data = payload.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data),
+              let object = parsed as? [String: Any],
+              carriesErrorPayload(object) else { return nil }
+        // 拿不到结构化字段时退回整帧文本（与 serverDetail 口径一致），随后照样过脱敏
+        let extracted = extractedMessage(from: payload) ?? payload
+        let cleaned = sanitizeDetail(extracted, limit: limit)
+        // 固定两段前缀：`InterpretationError.logCategory` 取 detail 的**第二个词**当 status
+        // （见 Interpretation/InterpretationProvider.swift 的 `logCategory`）。这里必须保持
+        // 「<固定标记> <可变正文>」两段结构：日志只落固定标记、不落服务端正文，
+        // 一旦把前缀改短/改长，类别就会退化成 `server(status=流式响应)` 这类无信息值。
+        return cleaned.isEmpty ? "流式响应 error 无详情" : "流式响应 error \(cleaned)"
+    }
+
+    /// 只认「非空 error 对象 / 非空 error 字符串」：`{"error": null}`、`{"error": {}}` 出现在正常流里
+    /// 不能误判成服务端报错，否则一次正常查询会被当成失败。
+    private static func carriesErrorPayload(_ object: [String: Any]) -> Bool {
+        if let error = object["error"] as? [String: Any] { return !error.isEmpty }
+        if let error = object["error"] as? String { return !error.isEmpty }
+        return false
     }
 
     /// 从错误响应体里挑可定位问题的结构化字段（OpenAI / Anthropic 风格的 error.message 等）。
@@ -191,11 +231,43 @@ enum LLMProviderSupport {
 
     // MARK: - OpenAI 兼容 chat/completions 的共享收发
 
+    /// 响应里表示「输出被 max_tokens 截断」的 finish_reason 取值。
+    /// 只有它才需要在展示层提示「可能不完整」；`stop` / `content_filter` 等一律不算。
+    static let lengthFinishReason = "length"
+
+    /// 一次 chat/completions 收发的结果：正文 + 是否触及输出长度上限。
+    ///
+    /// 截断标志刻意走**带外通道**而不是塞进 `Interpretation`：结果一旦带上它就会随内存缓存与历史
+    /// 一起固化，下次复用旧结果时仍提示「被截断」与事实不符；这里只把它交给展示层决定加不加提示。
+    struct ChatContent {
+        let content: String
+        /// 响应 `finish_reason == "length"`：输出被长度上限截断，正文可能不完整
+        let reachedLengthLimit: Bool
+    }
+
     /// 非流式响应：正文在 choices[0].message.content
     struct ChatCompletionResponse: Decodable {
         struct Choice: Decodable {
             struct Message: Decodable { let content: String }
             let message: Message
+            /// 结束原因（可选）：老端点 / 其它协议不带这个字段时解码为 nil，不影响既有解析
+            let finishReason: String?
+
+            enum CodingKeys: String, CodingKey {
+                case message
+                case finishReason = "finish_reason"
+            }
+
+            /// 手写解码：`message` 仍严格解码（缺了就是坏响应），
+            /// `finish_reason` 容错——非标 OpenAI 兼容端点会把它写成数字 / 数组 / 对象
+            /// （`0` / `["stop"]` / `{"type":"stop"}`），合成 init 的 `decodeIfPresent(String.self)`
+            /// 会抛 typeMismatch，把一个只影响「是否提示被截断」的字段升级成整包 badResponse
+            /// （改动前这类响应是能正常拿到正文的）。类型不匹配一律按「无 finish_reason」处理。
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                message = try container.decode(Message.self, forKey: .message)
+                finishReason = try? container.decodeIfPresent(String.self, forKey: .finishReason)
+            }
         }
         let choices: [Choice]
     }
@@ -204,7 +276,25 @@ enum LLMProviderSupport {
     struct ChatCompletionChunk: Decodable {
         struct Choice: Decodable {
             struct Delta: Decodable { let content: String? }
-            let delta: Delta
+            /// delta 可选：收尾帧常只带 `finish_reason` 而完全省略 delta，
+            /// 缺了它整帧就解不出来，截断标志会跟着丢
+            let delta: Delta?
+            /// 结束原因（可选）：常与空 delta 一起出现在最后一帧
+            let finishReason: String?
+
+            enum CodingKeys: String, CodingKey {
+                case delta
+                case finishReason = "finish_reason"
+            }
+
+            /// 手写解码：`delta` 仍按原样解码（可选字段，缺了不算错），`finish_reason` 容错。
+            /// 流式路径对整帧用 `try?`，一旦这里抛 typeMismatch 整帧会被静默跳过——
+            /// 正文与截断标志一起丢，最终退化成空 badResponse；字段类型不匹配不该有这种后果。
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                delta = try container.decodeIfPresent(Delta.self, forKey: .delta)
+                finishReason = try? container.decodeIfPresent(String.self, forKey: .finishReason)
+            }
         }
         let choices: [Choice]
     }
@@ -214,6 +304,14 @@ enum LLMProviderSupport {
     static func fetchChatContent(
         _ request: URLRequest, session: URLSession, timeoutSeconds: Int = 20
     ) async throws -> String {
+        try await fetchChatResult(request, session: session, timeoutSeconds: timeoutSeconds).content
+    }
+
+    /// 非流式请求的完整结果（正文 + 截断标志）。
+    /// `fetchChatContent` 只是它的薄封装：既有调用点的 `String` 签名与语义保持不变。
+    static func fetchChatResult(
+        _ request: URLRequest, session: URLSession, timeoutSeconds: Int = 20
+    ) async throws -> ChatContent {
         let data: Data
         let response: URLResponse
         do {
@@ -233,10 +331,13 @@ enum LLMProviderSupport {
         } catch {
             throw InterpretationError.badResponse
         }
-        guard let raw = decoded.choices.first?.message.content, !raw.isEmpty else {
+        guard let choice = decoded.choices.first, !choice.message.content.isEmpty else {
             throw InterpretationError.badResponse
         }
-        return raw
+        return ChatContent(
+            content: choice.message.content,
+            reachedLengthLimit: choice.finishReason == lengthFinishReason
+        )
     }
 
     /// 发起 chat/completions SSE 请求：逐行解析 `data: {...}`，返回累积正文。
@@ -245,6 +346,15 @@ enum LLMProviderSupport {
         _ request: URLRequest, session: URLSession,
         onDelta: @escaping @MainActor (String) -> Void
     ) async throws -> String {
+        try await streamChatResult(request, session: session, onDelta: onDelta).content
+    }
+
+    /// 流式请求的完整结果（累积正文 + 截断标志）。
+    /// `streamChatContent` 只是它的薄封装：既有调用点的 `String` 签名与语义保持不变。
+    static func streamChatResult(
+        _ request: URLRequest, session: URLSession,
+        onDelta: @escaping @MainActor (String) -> Void
+    ) async throws -> ChatContent {
         let bytes: URLSession.AsyncBytes
         let response: URLResponse
         do {
@@ -264,21 +374,31 @@ enum LLMProviderSupport {
         }
 
         var accumulated = ""
+        var reachedLengthLimit = false
         for try await line in bytes.lines {
             try Task.checkCancellation()
             guard line.hasPrefix("data:") else { continue }
             let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
             if payload == "[DONE]" { break }
+            // 先探测错误载荷：error 帧结构与增量块不同，解不出会被下面的 try? 静默跳过，
+            // 服务端明确报错时用户只看到空 badResponse，排查无从下手
+            if let detail = streamErrorDetail(from: payload) {
+                throw InterpretationError.server(detail)
+            }
             guard let jsonData = payload.data(using: .utf8),
-                  let chunk = try? JSONDecoder().decode(ChatCompletionChunk.self, from: jsonData),
-                  let piece = chunk.choices.first?.delta.content else { continue }
+                  let chunk = try? JSONDecoder().decode(ChatCompletionChunk.self, from: jsonData) else { continue }
+            let choice = chunk.choices.first
+            // finish_reason 常与空 delta 一起出现在最后一帧：必须在判空 content 之前记下来，
+            // 否则这一帧会被 continue 跳过，截断标志就丢了
+            if choice?.finishReason == lengthFinishReason { reachedLengthLimit = true }
+            guard let piece = choice?.delta?.content else { continue }
             accumulated += piece
             await onDelta(accumulated)
         }
         guard !accumulated.isEmpty else {
             throw InterpretationError.badResponse
         }
-        return accumulated
+        return ChatContent(content: accumulated, reachedLengthLimit: reachedLengthLimit)
     }
 
     /// LLM 结果收尾：去首尾空白、剥偶发代码围栏，统一标为 LLM 来源（释义与追问共用）

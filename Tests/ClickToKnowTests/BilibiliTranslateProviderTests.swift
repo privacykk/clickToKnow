@@ -365,4 +365,199 @@ final class BilibiliTranslateProviderTests: XCTestCase {
         XCTAssertEqual(messages.count, 1)
         XCTAssertEqual(messages.first?["role"] as? String, "user")
     }
+
+    // MARK: - 密钥不外发（端到端）
+
+    /// 环境变量里有密钥时，经 `ProviderFactory.snapshot` 装配出的翻译请求仍不得带 Authorization：
+    /// `effectiveAPIKey` 对**所有**配置返回同一把 env key，翻译专用协议必须在消费侧收口，
+    /// 否则用户给其他厂商配的密钥会被发往 B 站这个第三方端点。
+    func testSnapshotWithEnvironmentKeyStillOmitsAuthorization() async throws {
+        let originalKey = ProcessInfo.processInfo.environment["CLICKTOKNOW_API_KEY"]
+        setenv("CLICKTOKNOW_API_KEY", "sk-env-secret", 1)
+        defer {
+            if let originalKey {
+                setenv("CLICKTOKNOW_API_KEY", originalKey, 1)
+            } else {
+                unsetenv("CLICKTOKNOW_API_KEY")
+            }
+        }
+
+        let suite = TestHelpers.makeIsolatedSuite(prefix: "ctk-bilibili-env")
+        defer { suite.cleanUp() }
+        let config = TestHelpers.makeConfig(
+            defaults: suite.defaults, secrets: TestHelpers.InMemorySecretStore()
+        )
+        let profile = APIProfile(
+            apiProtocol: .bilibiliTranslate,
+            baseURL: "https://index-translate.bilibili.com/v1",
+            model: "Index-Translate-35B-A3B"
+        )
+        config.upsertProfile(profile)
+        config.activeProfileID = profile.id
+        // 前置条件：环境变量确实对所有配置生效，否则本用例什么也测不到
+        XCTAssertEqual(config.effectiveAPIKey(for: profile), "sk-env-secret")
+
+        let snapshot = ProviderFactory.snapshot(for: .translation, from: config)
+        XCTAssertEqual(snapshot.apiKey, "", "翻译专用协议不得把 env key 带进快照")
+        XCTAssertTrue(snapshot.usesLLM, "免费端点无密钥也必须走 LLM，不能退回词典兜底")
+
+        var authorization: String?
+        let body = Data(#"{"choices":[{"message":{"content":"ok"}}]}"#.utf8)
+        MockURLProtocol.responder = { request in
+            authorization = request.value(forHTTPHeaderField: "Authorization")
+            let response = HTTPURLResponse(
+                url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil
+            )!
+            return (response, body)
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        // 按快照字段原样装配请求（ProviderFactory.make 不接受 session 注入，这里只复用快照取值）
+        _ = try await BilibiliTranslateProvider(
+            config: LLMEndpointConfig(
+                baseURL: snapshot.baseURL, apiKey: snapshot.apiKey, model: snapshot.model,
+                explanationStyle: snapshot.explanationStyle,
+                outputLanguage: snapshot.outputLanguage, customPrompt: snapshot.customPrompt
+            ),
+            session: URLSession(configuration: configuration)
+        ).interpret("hello", context: nil)
+
+        XCTAssertNil(authorization, "发往 B 站端点的请求不得带 Authorization")
+    }
+
+    // MARK: - 输出长度上限（finish_reason == "length"）
+
+    /// 非流式：finish_reason 为 length 时带外标志置位，且结果正文不带展示层提示
+    func testNonStreamingReportsLengthLimitWithoutTouchingResult() async throws {
+        MockURLProtocol.responder = { request in
+            let body = Data(#"{"choices":[{"message":{"content":"Hello"},"finish_reason":"length"}]}"#.utf8)
+            return (self.httpResponse(status: 200, url: request.url!), body)
+        }
+        let provider = makeProvider()
+
+        let result = try await provider.interpret("你好", context: nil)
+
+        XCTAssertTrue(provider.reachedOutputLengthLimit, "finish_reason == length 时必须置位")
+        XCTAssertEqual(result.content, "Hello", "结果正文不得带提示：它会随缓存与历史一起固化")
+        XCTAssertFalse(result.content.contains(AppDelegate.outputLengthLimitHint))
+    }
+
+    /// finish_reason 为 stop 或字段缺失都不算截断（老端点 / 其它协议不带这个字段）
+    func testNonStreamingDoesNotReportLimitForOtherFinishReasons() async throws {
+        let bodies = [
+            #"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#,
+            #"{"choices":[{"message":{"content":"ok"}}]}"#,
+        ]
+        for body in bodies {
+            MockURLProtocol.responder = { request in
+                (self.httpResponse(status: 200, url: request.url!), Data(body.utf8))
+            }
+            let provider = makeProvider()
+            _ = try await provider.interpret("你好", context: nil)
+            XCTAssertFalse(provider.reachedOutputLengthLimit, "实际响应：\(body)")
+        }
+    }
+
+    /// 流式：finish_reason 常与空 delta 一起出现在最后一帧，判空 content 时不得把它跳过
+    func testStreamingCapturesLengthLimitFromEmptyDeltaChunk() async throws {
+        let sse = """
+        data: {"choices":[{"delta":{"content":"Hello"},"index":0}]}
+
+        data: {"choices":[{"delta":{},"finish_reason":"length"}]}
+
+        data: [DONE]
+
+        """
+        MockURLProtocol.responder = { request in
+            (self.httpResponse(status: 200, url: request.url!), Data(sse.utf8))
+        }
+        let provider = makeProvider()
+
+        let result = try await provider.interpretStreaming("你好", context: nil) { _ in }
+
+        XCTAssertTrue(provider.reachedOutputLengthLimit, "收尾帧的 finish_reason 必须被捕获")
+        XCTAssertEqual(result.content, "Hello")
+    }
+
+    /// 收尾帧整帧省略 delta 时（部分网关只发 finish_reason）同样要捕获
+    func testStreamingCapturesLengthLimitWhenDeltaKeyMissing() async throws {
+        let sse = """
+        data: {"choices":[{"delta":{"content":"Hi"}}]}
+
+        data: {"choices":[{"finish_reason":"length"}]}
+
+        data: [DONE]
+
+        """
+        MockURLProtocol.responder = { request in
+            (self.httpResponse(status: 200, url: request.url!), Data(sse.utf8))
+        }
+        let provider = makeProvider()
+
+        let result = try await provider.interpretStreaming("你好", context: nil) { _ in }
+
+        XCTAssertTrue(provider.reachedOutputLengthLimit, "省略 delta 的收尾帧也必须解出 finish_reason")
+        XCTAssertEqual(result.content, "Hi")
+    }
+
+    /// 展示层边界：提示只在 displayBody 追加；缓存往返与结果正文（进历史的那份）都不含它
+    func testLengthLimitHintStaysInDisplayLayerOnly() async throws {
+        MockURLProtocol.responder = { request in
+            let body = Data(#"{"choices":[{"message":{"content":"Hello"},"finish_reason":"length"}]}"#.utf8)
+            return (self.httpResponse(status: 200, url: request.url!), body)
+        }
+        let provider = makeProvider()
+        let result = try await provider.interpret("你好", context: nil)
+
+        let displayed = AppDelegate.displayBody(
+            result.content, reachedLengthLimit: provider.reachedOutputLengthLimit
+        )
+        XCTAssertTrue(displayed.hasSuffix(AppDelegate.outputLengthLimitHint), "展示层应在译文末尾追加提示")
+        XCTAssertTrue(displayed.contains("Hello"), "译文本身不得被提示覆盖")
+
+        // 缓存往返：存进去的是不带提示的 result，取出来仍不带（历史写入用的也是这份 result）
+        let cache = InterpretationCache()
+        let key = InterpretationCache.key(
+            term: "你好", context: nil, source: result.source,
+            baseURL: "https://index-translate.bilibili.com/v1",
+            model: "Index-Translate-35B-A3B",
+            apiProtocol: .bilibiliTranslate, profileID: nil,
+            explanationStyle: .translation
+        )
+        cache.put(key, result)
+        let cached = try XCTUnwrap(cache.get(key))
+        XCTAssertFalse(cached.content.contains(AppDelegate.outputLengthLimitHint), "提示不得进缓存")
+
+        // 未截断时展示正文原样返回，不追加任何东西
+        XCTAssertEqual(AppDelegate.displayBody("Hello", reachedLengthLimit: false), "Hello")
+    }
+
+    /// 解码兼容：finish_reason 缺失为 nil；流式收尾帧省略 delta 也能解出（否则整帧解码失败会丢掉标志）
+    func testChatCompletionDecodingToleratesMissingFinishReasonAndDelta() throws {
+        let withoutReason = try JSONDecoder().decode(
+            LLMProviderSupport.ChatCompletionResponse.self,
+            from: Data(#"{"choices":[{"message":{"content":"ok"}}]}"#.utf8)
+        )
+        XCTAssertNil(withoutReason.choices.first?.finishReason, "字段缺失应解为 nil，不得抛错")
+
+        let withLength = try JSONDecoder().decode(
+            LLMProviderSupport.ChatCompletionResponse.self,
+            from: Data(#"{"choices":[{"message":{"content":"ok"},"finish_reason":"length"}]}"#.utf8)
+        )
+        XCTAssertEqual(withLength.choices.first?.finishReason, LLMProviderSupport.lengthFinishReason)
+
+        let tailChunk = try JSONDecoder().decode(
+            LLMProviderSupport.ChatCompletionChunk.self,
+            from: Data(#"{"choices":[{"finish_reason":"length"}]}"#.utf8)
+        )
+        XCTAssertNil(tailChunk.choices.first?.delta)
+        XCTAssertEqual(tailChunk.choices.first?.finishReason, "length")
+
+        let plainChunk = try JSONDecoder().decode(
+            LLMProviderSupport.ChatCompletionChunk.self,
+            from: Data(#"{"choices":[{"delta":{"content":"Hi"}}]}"#.utf8)
+        )
+        XCTAssertEqual(plainChunk.choices.first?.delta?.content, "Hi")
+        XCTAssertNil(plainChunk.choices.first?.finishReason)
+    }
 }

@@ -86,4 +86,48 @@ final class ServerErrorRedactionTests: XCTestCase {
         XCTAssertEqual(InterpretationError.notFound.logCategory, "notFound")
         XCTAssertEqual(InterpretationError.badResponse.logCategory, "badResponse")
     }
+
+    // MARK: - SSE 错误帧（无 HTTP 状态码，单独探测）
+
+    /// SSE error 帧：保留可定位的 type/code/message，但不打码的密钥不得进文案
+    func test_streamErrorDetailKeepsMessageAndRedactsKey() throws {
+        let payload = """
+        {"error":{"type":"invalid_request_error","code":"invalid_api_key",\
+        "message":"Incorrect API key provided: sk-live-abcdef1234567890"}}
+        """
+        let detail = try XCTUnwrap(LLMProviderSupport.streamErrorDetail(from: payload))
+        XCTAssertTrue(detail.hasPrefix("流式响应 error "), "实际：\(detail)")
+        XCTAssertTrue(detail.contains("invalid_api_key"))
+        XCTAssertTrue(detail.contains("invalid_request_error"))
+        XCTAssertFalse(detail.contains("sk-live-abcdef1234567890"), "密钥不得出现在摘要里")
+        XCTAssertTrue(detail.contains("***"))
+    }
+
+    /// 超长 error 帧同样限长，且按 Character 截断（不切出半个 UTF-8 字符）
+    func test_streamErrorDetailIsBounded() throws {
+        let long = String(repeating: "载荷均衡", count: 100)
+        let detail = try XCTUnwrap(LLMProviderSupport.streamErrorDetail(from: #"{"error":{"message":"\#(long)"}}"#))
+        let body = detail.replacingOccurrences(of: "流式响应 error ", with: "")
+        XCTAssertEqual(body.count, LLMProviderSupport.serverDetailLimit + 1)
+        XCTAssertTrue(body.hasSuffix("…"))
+        XCTAssertFalse(detail.contains("\u{FFFD}"))
+    }
+
+    /// 不是错误帧就返回 nil：正常增量帧、`{"error": null}`、空 error 对象、非 JSON 文本都不能误判
+    func test_streamErrorDetailIgnoresNonErrorFrames() {
+        XCTAssertNil(LLMProviderSupport.streamErrorDetail(from: #"{"choices":[{"delta":{"content":"error 这个词"}}]}"#))
+        XCTAssertNil(LLMProviderSupport.streamErrorDetail(from: #"{"choices":[{"delta":{"content":"ok"}}],"error":null}"#))
+        XCTAssertNil(LLMProviderSupport.streamErrorDetail(from: #"{"error":{}}"#))
+        XCTAssertNil(LLMProviderSupport.streamErrorDetail(from: "not json at all"))
+        XCTAssertNil(LLMProviderSupport.streamErrorDetail(from: "[DONE]"))
+    }
+
+    /// error 载荷里没有可用文案时也要报「服务端出错了」，而不是静默退化成空响应
+    func test_streamErrorDetailWithoutMessageStillReports() throws {
+        let blank = try XCTUnwrap(LLMProviderSupport.streamErrorDetail(from: #"{"error":{"message":"   "}}"#))
+        XCTAssertEqual(blank, "流式响应 error 无详情")
+
+        let text = try XCTUnwrap(LLMProviderSupport.streamErrorDetail(from: #"{"error":"upstream timeout"}"#))
+        XCTAssertTrue(text.contains("upstream timeout"), "实际：\(text)")
+    }
 }

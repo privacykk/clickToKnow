@@ -102,6 +102,10 @@ enum InterpretationError: Error {
         case .badResponse: return "badResponse"
         case .badConfiguration: return "badConfiguration"
         case .server(let detail):
+            // 取 detail 的**第二个词**当 status：第一段是固定标记（`HTTP` / `流式响应`），
+            // 第二段才是可聚合的状态（状态码 / `error`）。`LLMProviderSupport.streamErrorDetail`
+            // 依赖这条契约把前缀固定成「<固定标记> <可变正文>」两段——
+            // 改前缀会让流式错误的类别退化成 `server(status=流式响应)` 这类无信息值。
             let status = detail.split(separator: " ").dropFirst().first.map(String.init) ?? "unknown"
             return "server(status=\(status))"
         }

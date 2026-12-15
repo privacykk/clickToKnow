@@ -85,6 +85,75 @@ final class OpenAICompatStreamingTests: XCTestCase {
         }
     }
 
+    /// SSE 里出现 `{"error":…}` 帧：必须抛出带服务端 message 的 server 错误，
+    /// 而不是让 error 帧被静默跳过、最终退化成空 badResponse
+    func testStreamingErrorFrameThrowsServerMessage() async throws {
+        let sse = """
+        data: {"choices":[{"delta":{"content":"部分正文"},"index":0}]}
+
+        data: {"error":{"type":"rate_limit_error","code":"429","message":"rate limit exceeded"}}
+
+        data: [DONE]
+
+        """
+        MockURLProtocol.responder = { request in
+            (self.httpResponse(status: 200, url: request.url!), Data(sse.utf8))
+        }
+        do {
+            _ = try await makeProvider().interpretStreaming("helm", context: nil) { _ in }
+            XCTFail("预期抛 server 错误")
+        } catch let error as InterpretationError {
+            guard case .server(let detail) = error else {
+                return XCTFail("预期 server，实际 \(error)")
+            }
+            XCTAssertTrue(detail.contains("rate limit exceeded"), "实际：\(detail)")
+            XCTAssertTrue(detail.contains("rate_limit_error"), "实际：\(detail)")
+            // 日志分类只落固定标记，不得把服务端正文带进日志
+            XCTAssertEqual(error.logCategory, "server(status=error)")
+        }
+    }
+
+    /// 正常流不受影响：正文里恰好出现 error 字样、或帧里带 `"error": null`，都不得被误判成错误帧
+    func testStreamingFramesMentioningErrorStayNormal() async throws {
+        let sse = """
+        data: {"choices":[{"delta":{"content":"error 这个字段"},"index":0}],"error":null}
+
+        data: {"choices":[{"delta":{"content":"不是报错"},"index":0}]}
+
+        data: [DONE]
+
+        """
+        MockURLProtocol.responder = { request in
+            (self.httpResponse(status: 200, url: request.url!), Data(sse.utf8))
+        }
+        let result = try await makeProvider().interpretStreaming("helm", context: nil) { _ in }
+        XCTAssertEqual(result.content, "error 这个字段不是报错")
+    }
+
+    /// 错误帧摘要必须过脱敏：凭证打码 + 限长，密钥不得随文案进弹窗
+    func testStreamingErrorFrameRedactsSecretsAndBoundsLength() async throws {
+        let message = "Incorrect API key provided: sk-live-abcdef1234567890 " + String(repeating: "余额不足 ", count: 60)
+        let sse = "data: {\"error\":{\"message\":\"\(message)\"}}\n\ndata: [DONE]\n\n"
+        MockURLProtocol.responder = { request in
+            (self.httpResponse(status: 200, url: request.url!), Data(sse.utf8))
+        }
+        do {
+            _ = try await makeProvider().interpretStreaming("helm", context: nil) { _ in }
+            XCTFail("预期抛 server 错误")
+        } catch let error as InterpretationError {
+            guard case .server(let detail) = error else {
+                return XCTFail("预期 server，实际 \(error)")
+            }
+            XCTAssertFalse(detail.contains("sk-live-abcdef1234567890"), "密钥不得出现在文案里：\(detail)")
+            XCTAssertTrue(detail.contains("***"), "实际：\(detail)")
+            XCTAssertTrue(detail.hasSuffix("…"), "超长必须限长：\(detail)")
+            XCTAssertLessThanOrEqual(
+                detail.count,
+                "流式响应 error ".count + LLMProviderSupport.serverDetailLimit + 1
+            )
+        }
+    }
+
     /// 非流式整包路径同样携带上下文
     func testInterpretCarriesContext() async throws {
         var capturedBody: Data?
@@ -115,6 +184,45 @@ final class OpenAICompatStreamingTests: XCTestCase {
             }
         } catch {
             XCTFail("预期 InterpretationError，实际 \(error)")
+        }
+    }
+
+    // MARK: - finish_reason 类型容错
+
+    /// 非流式：非标 OpenAI 兼容端点把 `finish_reason` 写成数字 / 数组 / 对象时，仍必须正常拿到正文。
+    /// 该字段只影响「是否提示被截断」，类型不匹配不得把整包拖成 badResponse（改动前这些响应是成功的）。
+    func testInterpretToleratesNonStringFinishReason() async throws {
+        for reason in ["0", #"["stop"]"#, #"{"type":"stop"}"#] {
+            MockURLProtocol.responder = { request in
+                let body = #"{"choices":[{"message":{"content":"ok"},"finish_reason":"# + reason + "}]}"
+                return (self.httpResponse(status: 200, url: request.url!), Data(body.utf8))
+            }
+            let result = try await makeProvider().interpret("helm", context: nil)
+            XCTAssertEqual(result.content, "ok", "实际 finish_reason：\(reason)")
+        }
+    }
+
+    /// 流式：整帧解码走 `try?`，`finish_reason` 类型不匹配一旦抛错就会连正文一起被跳过，
+    /// 最终退化成空 badResponse——非标端点必须仍能拿到完整正文与增量回调。
+    func testStreamingToleratesNonStringFinishReason() async throws {
+        for reason in ["0", #"["stop"]"#, #"{"type":"stop"}"#] {
+            let sse = """
+            data: {"choices":[{"delta":{"content":"Hel"},"finish_reason":\(reason)}]}
+
+            data: {"choices":[{"delta":{"content":"lo"},"finish_reason":\(reason)}]}
+
+            data: [DONE]
+
+            """
+            MockURLProtocol.responder = { request in
+                (self.httpResponse(status: 200, url: request.url!), Data(sse.utf8))
+            }
+            var deltas: [String] = []
+            let result = try await makeProvider().interpretStreaming("helm", context: nil) { partial in
+                deltas.append(partial)
+            }
+            XCTAssertEqual(result.content, "Hello", "实际 finish_reason：\(reason)")
+            XCTAssertEqual(deltas, ["Hel", "Hello"], "实际 finish_reason：\(reason)")
         }
     }
 }

@@ -1,5 +1,15 @@
 import Foundation
 
+/// 可选能力：本次输出是否触及模型的输出长度上限（响应 `finish_reason == "length"`）。
+///
+/// 标志走**带外通道**而不是塞进 `Interpretation`：结果一旦带上它就会随内存缓存与历史一起固化，
+/// 复用旧结果时仍提示「被截断」与事实不符。AppDelegate 只在展示层据此追加一行提示，
+/// 缓存键 / 指纹 / 历史内容都不受影响。
+protocol OutputTruncationReporting: AnyObject {
+    /// 最近一次 `interpret` / `interpretStreaming` 的输出是否被长度上限截断
+    var reachedOutputLengthLimit: Bool { get }
+}
+
 /// 哔哩哔哩免费翻译接口（index-translate）客户端。
 ///
 /// 端点与请求体按官方示例：**单条 user 消息**（不带 system 消息）+ `temperature: 0` +
@@ -9,11 +19,22 @@ import Foundation
 ///
 /// 免费端点不需要鉴权：密钥为空时**不发** Authorization 头（发 `Bearer ` 空值会被网关判为无效凭证）。
 /// 不实现 `FollowUpAsking`：翻译模型回答不了「对选中内容提问」，装配侧据此隐藏追问入口。
-final class BilibiliTranslateProvider: StreamingInterpretationProvider, LLMPinging {
+final class BilibiliTranslateProvider: StreamingInterpretationProvider, LLMPinging, OutputTruncationReporting {
     typealias Config = LLMEndpointConfig
 
     private let config: Config
     private let session: URLSession
+    /// 最近一次查询的截断标志：Provider 实例按查询创建、读写都在同一条任务链上，
+    /// 加锁只是为了让它在并发检查下也成立（不用静态可变状态，避免跨查询串味）
+    private let truncationLock = NSLock()
+    private var truncatedOutput = false
+
+    /// 最近一次输出是否被 max_tokens 截断（展示层提示用，不进缓存 / 历史）
+    var reachedOutputLengthLimit: Bool { truncationLock.withLock { truncatedOutput } }
+
+    private func recordTruncation(_ reached: Bool) {
+        truncationLock.withLock { truncatedOutput = reached }
+    }
 
     /// session 可注入，便于测试替换为本地 stub
     init(config: Config, session: URLSession = LLMProviderSupport.makeSession()) {
@@ -24,9 +45,9 @@ final class BilibiliTranslateProvider: StreamingInterpretationProvider, LLMPingi
     /// 非流式整包路径（关闭「流式显示释义」时走这里）
     func interpret(_ text: String, context: String?) async throws -> Interpretation {
         let request = try makeRequest(text: text, context: context, stream: false)
-        return LLMProviderSupport.makeLLMResult(
-            term: text, raw: try await LLMProviderSupport.fetchChatContent(request, session: session)
-        )
+        let outcome = try await LLMProviderSupport.fetchChatResult(request, session: session)
+        recordTruncation(outcome.reachedLengthLimit)
+        return LLMProviderSupport.makeLLMResult(term: text, raw: outcome.content)
     }
 
     /// 流式路径：端点返回标准 OpenAI SSE，复用共享的逐行解析（增量是累积正文）
@@ -36,10 +57,11 @@ final class BilibiliTranslateProvider: StreamingInterpretationProvider, LLMPingi
         onDelta: @escaping @MainActor (String) -> Void
     ) async throws -> Interpretation {
         let request = try makeRequest(text: text, context: context, stream: true)
-        return LLMProviderSupport.makeLLMResult(
-            term: text,
-            raw: try await LLMProviderSupport.streamChatContent(request, session: session, onDelta: onDelta)
+        let outcome = try await LLMProviderSupport.streamChatResult(
+            request, session: session, onDelta: onDelta
         )
+        recordTruncation(outcome.reachedLengthLimit)
+        return LLMProviderSupport.makeLLMResult(term: text, raw: outcome.content)
     }
 
     /// 最小连通探测：按翻译请求格式发一句最短文本，验证端点 / 模型名可用。
