@@ -35,9 +35,11 @@ struct LLMConnectionTester {
         guard !trimmedURL.isEmpty, !trimmedModel.isEmpty else {
             return .failure(reason: "请先填写 Base URL 与 Model")
         }
-        // 环境变量/.env 是全局生效的密钥来源（不是某个配置的私钥），可以代入；其余一律不借用
+        // 环境变量/.env 是全局生效的密钥来源（不是某个配置的私钥），可以代入；其余一律不借用。
+        // 翻译专用协议（免费端点）是例外：代入 env key 等于把用户给其他厂商配的密钥发往第三方，
+        // 空密钥就保持空（Provider 侧「非空才发 Bearer」是最后一道闸）。
         let environmentKey = ProcessInfo.processInfo.environment["CLICKTOKNOW_API_KEY"] ?? ""
-        let effectiveKey = apiKey.isEmpty ? environmentKey : apiKey
+        let effectiveKey = (apiKey.isEmpty && !apiProtocol.isTranslationOnly) ? environmentKey : apiKey
         let provider = makeProvider(
             .init(baseURL: trimmedURL, apiKey: effectiveKey, model: trimmedModel),
             apiProtocol

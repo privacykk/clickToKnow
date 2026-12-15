@@ -18,12 +18,19 @@ enum ProviderFactory {
         let profile = (effectiveStyle == .translation ? config.translationProfile : nil)
             ?? config.activeProfile
         let localOnly = config.localDictionaryOnly
+        let apiProtocol = profile?.apiProtocol ?? .openAICompatible
+        // 翻译专用协议（免费端点）一律不带密钥：effectiveAPIKey 在环境变量生效时对**所有**配置
+        // 返回同一个 env key，照常带出去等于把用户给其他厂商配的密钥发往第三方端点。
+        // 密钥可选协议本就以 .ready 判定（见 AppConfig.llmStatus），置空不会让它退回词典。
+        let apiKey = (localOnly || apiProtocol.isTranslationOnly)
+            ? ""
+            : config.effectiveAPIKey(for: profile)
         return QuerySnapshot(
             profileID: profile?.id,
-            apiProtocol: profile?.apiProtocol ?? .openAICompatible,
+            apiProtocol: apiProtocol,
             baseURL: profile?.baseURL ?? "",
             model: profile?.model ?? "",
-            apiKey: localOnly ? "" : config.effectiveAPIKey(for: profile),
+            apiKey: apiKey,
             localDictionaryOnly: localOnly,
             sendsContext: config.sendsQueryContext,
             explanationStyle: effectiveStyle,
@@ -36,16 +43,18 @@ enum ProviderFactory {
     /// 按快照装配 Provider：快照里已判定走词典时直接返回系统词典实现
     static func make(_ snapshot: QuerySnapshot) -> InterpretationProvider {
         guard snapshot.usesLLM else { return SystemDictionaryProvider() }
-        return make(
-            endpoint: LLMEndpointConfig(
-                baseURL: snapshot.baseURL,
-                apiKey: snapshot.apiKey,
-                model: snapshot.model,
-                explanationStyle: snapshot.explanationStyle,
-                outputLanguage: snapshot.outputLanguage,
-                customPrompt: snapshot.customPrompt
-            ),
-            apiProtocol: snapshot.apiProtocol
+        return make(endpoint: endpoint(for: snapshot), apiProtocol: snapshot.apiProtocol)
+    }
+
+    /// 快照 → 端点三件套（释义与追问共用，避免两处各拼一次造成字段漂移）
+    private static func endpoint(for snapshot: QuerySnapshot) -> LLMEndpointConfig {
+        LLMEndpointConfig(
+            baseURL: snapshot.baseURL,
+            apiKey: snapshot.apiKey,
+            model: snapshot.model,
+            explanationStyle: snapshot.explanationStyle,
+            outputLanguage: snapshot.outputLanguage,
+            customPrompt: snapshot.customPrompt
         )
     }
 
@@ -65,10 +74,41 @@ enum ProviderFactory {
         }
     }
 
+    /// 协议 → 是否支持「对选中内容提问」的能力表，**全仓唯一的一份**。
+    ///
+    /// `makeFollowUpAsker` 的装配与 `AppDelegate` 的「提问」入口显隐都读它，
+    /// 两者口径一旦漂移就会露出一个点了没反应的按钮，所以刻意不再用
+    /// `as? any FollowUpAsking` 动态转换碰运气。switch 穷举所有协议：
+    /// 新增协议漏改这里会在编译期报错，而不是运行时静默返回 nil。
+    static func supportsFollowUp(_ apiProtocol: APIProtocol) -> Bool {
+        switch apiProtocol {
+        case .openAICompatible, .openAIResponses, .anthropic, .gemini:
+            return true
+        case .bilibiliTranslate:
+            // 翻译专用协议只会翻译，Provider 不实现 FollowUpAsking
+            return false
+        }
+    }
+
+    /// 快照是否支持追问：能力表 + `usesLLM` 闸门（系统词典回答不了问题）。
+    /// 入口判定与装配走同一个函数，语义不可能分叉。
+    static func supportsFollowUp(_ snapshot: QuerySnapshot) -> Bool {
+        snapshot.usesLLM && supportsFollowUp(snapshot.apiProtocol)
+    }
+
     /// 按快照装配追问 Provider：只有真正走 LLM 的协议实现才具备追问能力——
     /// 系统词典回答不了问题，走词典兜底时返回 nil，调用方据此隐藏「提问」入口。
     static func makeFollowUpAsker(_ snapshot: QuerySnapshot) -> (any FollowUpAsking)? {
-        guard snapshot.usesLLM else { return nil }
-        return make(snapshot) as? any FollowUpAsking
+        guard supportsFollowUp(snapshot) else { return nil }
+        let config = endpoint(for: snapshot)
+        // 按能力表分支返回具体类型：Provider 若不再实现 FollowUpAsking 会在编译期报错，
+        // 而不是运行时靠动态转换悄悄退化成 nil（那时入口判定与实际能力就分叉了）。
+        switch snapshot.apiProtocol {
+        case .openAICompatible: return OpenAICompatProvider(config: config)
+        case .openAIResponses: return OpenAIResponsesProvider(config: config)
+        case .anthropic: return AnthropicProvider(config: config)
+        case .gemini: return GeminiProvider(config: config)
+        case .bilibiliTranslate: return nil
+        }
     }
 }

@@ -20,7 +20,7 @@ struct ModelCatalogFetcher {
             throw InterpretationError.badConfiguration
         }
 
-        var request = URLRequest(url: endpoint(base: base, apiProtocol: apiProtocol))
+        var request = URLRequest(url: try endpoint(base: base, apiProtocol: apiProtocol))
         request.httpMethod = "GET"
         request.timeoutInterval = 15 // 目录拉取不应久等
         switch apiProtocol {
@@ -32,10 +32,10 @@ struct ModelCatalogFetcher {
         case .gemini:
             request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
         case .bilibiliTranslate:
-            // 免费端点无需鉴权：空白密钥不发 Authorization（空 Bearer 会被网关判为无效凭证）
-            if !apiKey.isEmpty {
-                request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-            }
+            // 免费端点无需鉴权：翻译专用协议**一律不发** Authorization。
+            // 传进来的密钥可能来自环境变量（用户给其他厂商配的那把），带出去等于泄露给第三方；
+            // 而空 Bearer 会被网关判为无效凭证，所以既不发空值也不发真值。
+            break
         }
 
         let data: Data
@@ -55,12 +55,27 @@ struct ModelCatalogFetcher {
     }
 
     /// 各协议的模型列表端点（差异只在 Anthropic 需补 /v1 前缀）
-    private func endpoint(base: String, apiProtocol: APIProtocol) -> URL {
+    ///
+    /// 非法地址必须在这里抛错而不是崩溃：`URL(string:)` 的容忍度随 Foundation 版本而变——
+    /// 老版本对含空格 / 非 ASCII 的字符串返回 nil（原来的强制解包直接崩掉设置页），
+    /// 新版本则静默百分号编码、把请求发往被改写的地址。显式按字符集拒绝一次，
+    /// 两种运行时下都得到同一个「配置无效」，也不会把请求悄悄发到别处。
+    private func endpoint(base: String, apiProtocol: APIProtocol) throws -> URL {
+        guard base.allSatisfy({ $0.isASCII && !$0.isWhitespace }) else {
+            throw InterpretationError.badConfiguration
+        }
         switch apiProtocol {
         // Anthropic 的 baseURL 不带 /v1（与 Messages 的拼接口径一致），其余 baseURL 自带版本段
-        case .anthropic: return URL(string: base + "/v1/models")!
+        case .anthropic:
+            guard let url = URL(string: base + "/v1/models") else {
+                throw InterpretationError.badConfiguration
+            }
+            return url
         case .openAICompatible, .openAIResponses, .gemini, .bilibiliTranslate:
-            return URL(string: base + "/models")!
+            guard let url = URL(string: base + "/models") else {
+                throw InterpretationError.badConfiguration
+            }
+            return url
         }
     }
 

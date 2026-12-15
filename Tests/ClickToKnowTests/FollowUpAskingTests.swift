@@ -348,4 +348,64 @@ final class FollowUpFactoryTests: XCTestCase {
             XCTAssertTrue(asker is any StreamingFollowUpAsking, "\(apiProtocol.rawValue) 应支持流式追问")
         }
     }
+
+    // MARK: - 协议 → 追问能力表
+
+    /// 能力表的静态判定：四种通用协议支持追问，翻译专用协议一律不支持
+    func test_supportsFollowUpPerProtocol() {
+        let supported: Set<APIProtocol> = [.openAICompatible, .openAIResponses, .anthropic, .gemini]
+        for apiProtocol in APIProtocol.allCases {
+            XCTAssertEqual(
+                ProviderFactory.supportsFollowUp(apiProtocol),
+                supported.contains(apiProtocol),
+                "\(apiProtocol.rawValue) 的追问能力与能力表不符"
+            )
+        }
+    }
+
+    /// 翻译专用协议（B 站翻译）不得露出「提问」入口：它的 Provider 不实现 FollowUpAsking
+    func test_translationOnlyProtocolDoesNotSupportFollowUp() {
+        for apiProtocol in APIProtocol.allCases where apiProtocol.isTranslationOnly {
+            XCTAssertFalse(ProviderFactory.supportsFollowUp(apiProtocol))
+            XCTAssertNil(
+                ProviderFactory.makeFollowUpAsker(snapshot(apiProtocol: apiProtocol)),
+                "翻译专用协议装配不出追问 Provider"
+            )
+        }
+        XCTAssertFalse(ProviderFactory.supportsFollowUp(.bilibiliTranslate))
+    }
+
+    /// 能力表与实际装配不得漂移：静态判定与 `makeFollowUpAsker` 的结果逐协议一致。
+    /// 两者一旦分叉，就会出现「按钮显示了但点了没反应」。
+    func test_capabilityTableMatchesAssembledProvider() {
+        for apiProtocol in APIProtocol.allCases {
+            let candidate = snapshot(apiProtocol: apiProtocol)
+            XCTAssertEqual(
+                ProviderFactory.supportsFollowUp(candidate),
+                ProviderFactory.makeFollowUpAsker(candidate) != nil,
+                "\(apiProtocol.rawValue) 的入口判定与实际装配不一致"
+            )
+        }
+    }
+
+    /// 走系统词典（usesLLM 为假）时无论协议如何都不可追问：词典回答不了问题
+    func test_supportsFollowUpIsFalseWithoutLLM() {
+        for apiProtocol in APIProtocol.allCases {
+            XCTAssertFalse(
+                ProviderFactory.supportsFollowUp(snapshot(apiProtocol: apiProtocol, apiKey: "")),
+                "\(apiProtocol.rawValue) 缺密钥走词典时不得可追问"
+            )
+            XCTAssertFalse(
+                ProviderFactory.supportsFollowUp(
+                    snapshot(apiProtocol: apiProtocol, localDictionaryOnly: true)
+                ),
+                "\(apiProtocol.rawValue) 仅本地词典时不得可追问"
+            )
+        }
+        XCTAssertFalse(ProviderFactory.supportsFollowUp(
+            QuerySnapshot(
+                profileID: nil, apiProtocol: .openAICompatible, baseURL: "", model: "", apiKey: ""
+            )
+        ))
+    }
 }

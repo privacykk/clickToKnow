@@ -498,7 +498,9 @@ struct LLMProfileEditorSheet: View {
 
     /// 当前表单密钥的解析状态（见 resolveFormKey）
     private var formKeyState: FormKeyState {
-        Self.resolveFormKey(existing: existing, baseURL: baseURL, input: apiKeyInput)
+        Self.resolveFormKey(
+            existing: existing, baseURL: baseURL, input: apiKeyInput, apiProtocol: apiProtocol
+        )
     }
 
     /// 密钥来源提示：掩码回显 + 来源说明；密钥永不以明文出现在 UI
@@ -578,14 +580,21 @@ struct LLMProfileEditorSheet: View {
     /// 「测试连接 / 拉取模型」会把 A 的密钥发往 B 的地址，而保存 B 时并不会复制该密钥，
     /// 测试通过与真实划词行为也不一致。编辑已有配置时只用它自己的密钥（含归属它的遗留存储），
     /// 且端点主机变了就不再自动沿用——密钥是按端点授权出去的。
+    ///
+    /// `apiProtocol` 为翻译专用协议（免费端点）时，**只认输入框里显式填的密钥**：
+    /// 环境变量对所有配置优先生效、已存密钥的读取链同样会回落到 env key，
+    /// 若照常借用，「测试连接 / 拉取模型」会把用户给其他厂商配的密钥发往第三方端点。
+    /// 默认值仅用于不关心协议的旧调用方（单测），生产路径始终传入表单当前协议。
     nonisolated static func resolveFormKey(
         existing: APIProfile?,
         baseURL: String,
         input: String,
+        apiProtocol: APIProtocol = .openAICompatible,
         config: AppConfig = .shared
     ) -> FormKeyState {
         let sanitized = LLMProviderSupport.sanitizedAPIKey(input)
         if !sanitized.isEmpty { return .input(sanitized) }
+        if apiProtocol.isTranslationOnly { return .none }
         // 环境变量/.env 对所有配置优先生效，与划词读取链一致
         if config.apiKeyFromEnvironment { return .environment(config.effectiveAPIKey(for: nil)) }
         guard let existing else { return .none }

@@ -125,4 +125,83 @@ final class ModelCatalogFetcherTests: XCTestCase {
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer sk-abcd")
         XCTAssertNil(request.value(forHTTPHeaderField: "Authorization")?.first(where: { $0.isNewline }))
     }
+
+    // MARK: - 非法 Base URL（不崩、不发请求）
+
+    /// 断言非法 baseURL 抛 badConfiguration，且一个请求都没发出去
+    private func assertRejectsBaseURL(
+        _ baseURL: String,
+        apiProtocol: APIProtocol = .openAICompatible,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async {
+        var requested = false
+        MockURLProtocol.responder = { request in
+            requested = true
+            return (self.httpResponse(status: 200, url: request.url!), Data(#"{"data":[{"id":"m"}]}"#.utf8))
+        }
+        do {
+            _ = try await makeFetcher().fetch(baseURL: baseURL, apiKey: "sk", apiProtocol: apiProtocol)
+            XCTFail("预期抛 badConfiguration", file: file, line: line)
+        } catch let error as InterpretationError {
+            guard case .badConfiguration = error else {
+                return XCTFail("预期 badConfiguration，实际 \(error)", file: file, line: line)
+            }
+        } catch {
+            XCTFail("预期 InterpretationError，实际 \(error)", file: file, line: line)
+        }
+        XCTAssertFalse(requested, "非法地址必须在发请求之前被拒绝：\(baseURL)", file: file, line: line)
+    }
+
+    /// 地址中间夹空格：`URL(string:)` 的容忍度随 Foundation 版本而变（老版本返回 nil、
+    /// 强制解包即崩；新版本静默百分号编码、请求被发往被改写的地址），两种都必须先拒绝
+    func testBaseURLWithInnerSpaceFailsAsBadConfiguration() async {
+        await assertRejectsBaseURL("https://api.example.com/my api")
+    }
+
+    /// 非 ASCII 地址（中文域名 / 中文路径）同理：不得崩溃，也不得被静默改写后发出去
+    func testBaseURLWithNonASCIIFailsAsBadConfiguration() async {
+        await assertRejectsBaseURL("https://api.例子.com")
+        await assertRejectsBaseURL("https://api.example.com/模型")
+    }
+
+    /// 合法地址仍按协议拼路径：Anthropic 补 /v1，其余一律 /models（不做「智能补 /v1」）
+    func testValidBaseURLKeepsProtocolSpecificModelsPath() async throws {
+        let cases: [(apiProtocol: APIProtocol, expectedPath: String, body: String)] = [
+            (.anthropic, "/v1/models", #"{"data":[{"id":"m"}]}"#),
+            (.openAICompatible, "/models", #"{"data":[{"id":"m"}]}"#),
+            (.openAIResponses, "/models", #"{"data":[{"id":"m"}]}"#),
+            (.bilibiliTranslate, "/models", #"{"data":[{"id":"m"}]}"#),
+            (.gemini, "/models", #"{"models":[{"name":"models/m"}]}"#),
+        ]
+        for (apiProtocol, expectedPath, body) in cases {
+            var captured: URLRequest?
+            MockURLProtocol.responder = { request in
+                captured = request
+                return (self.httpResponse(status: 200, url: request.url!), Data(body.utf8))
+            }
+            _ = try await makeFetcher().fetch(
+                baseURL: "https://api.example.com", apiKey: "sk", apiProtocol: apiProtocol
+            )
+            let request = try XCTUnwrap(captured, "\(apiProtocol) 未发出请求")
+            XCTAssertEqual(request.url?.path, expectedPath, "\(apiProtocol) 的模型列表路径不对")
+        }
+    }
+
+    /// 翻译专用协议（免费端点）一律不发 Authorization：调用方传进来的密钥
+    /// （可能是环境变量里给其他厂商配的那把）不得被带到第三方端点
+    func testTranslationOnlyProtocolNeverSendsAuthorization() async throws {
+        var captured: URLRequest?
+        MockURLProtocol.responder = { request in
+            captured = request
+            return (self.httpResponse(status: 200, url: request.url!), Data(#"{"data":[{"id":"m"}]}"#.utf8))
+        }
+        _ = try await makeFetcher().fetch(
+            baseURL: "https://index-translate.bilibili.com/v1",
+            apiKey: "sk-env-secret",
+            apiProtocol: .bilibiliTranslate
+        )
+        let request = try XCTUnwrap(captured)
+        XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"), "免费端点不得带 Authorization")
+    }
 }
