@@ -42,6 +42,11 @@ struct MarkdownDocument: Equatable {
 
     let blocks: [Block]
 
+    /// 可被反斜杠转义的行内标记字符：`\` 本身 + 会触发强调 / 行内代码 / 链接判定的字符。
+    /// 转义方（`MarkdownRenderer.escapingInline`）与解析方必须用同一张表，否则会出现
+    /// 「转义了但仍被解析」或「转义符残留成可见字符」两种不一致。
+    static let escapableInlineCharacters: Set<Character> = ["\\", "`", "*", "_", "[", "]"]
+
     /// 空文本 / 纯空白视为零块（渲染器无需特判）
     ///
     /// 用下标遍历而不是 `for line in lines`：表格要一次消费「表头 + 分隔行 + 数据行」多行，
@@ -116,6 +121,7 @@ struct MarkdownDocument: Equatable {
 
     /// 行内切分：`**粗体**`、`` `代码` ``、`[文字](链接)`。
     /// 标记不成对时按普通文字处理，保证任何输入都能读出内容。
+    /// 反斜杠转义（`\*` / `` \` `` / `\[` …）按字面字符处理，与 `MarkdownRenderer.escapingInline` 配套。
     static func inlineSegments(_ text: String) -> [InlineSegment] {
         var segments: [InlineSegment] = []
         var plain = ""
@@ -130,6 +136,17 @@ struct MarkdownDocument: Equatable {
         while index < text.endIndex {
             let remainder = text[index...]
 
+            // 反斜杠转义：下一个字符若是行内标记字符，就只当字面字符（反斜杠不进入结果）。
+            // 没有这层支持，转义方补的反斜杠既挡不住成对标记（行内代码只要后面还有反引号就会成段），
+            // 又会在正文里多出一个可见的反斜杠。
+            if remainder.hasPrefix("\\") {
+                let next = text.index(after: index)
+                if next < text.endIndex, escapableInlineCharacters.contains(text[next]) {
+                    plain.append(text[next])
+                    index = text.index(after: next)
+                    continue
+                }
+            }
             // **粗体**
             if remainder.hasPrefix("**") {
                 let contentStart = text.index(index, offsetBy: 2)

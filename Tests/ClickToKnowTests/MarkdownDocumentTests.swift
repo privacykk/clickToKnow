@@ -198,4 +198,55 @@ final class MarkdownDocumentTests: XCTestCase {
         let rendered = MarkdownRenderer.render("helm | /hɛlm/ | 舵")
         XCTAssertTrue(rendered.string.contains("helm | /hɛlm/ | 舵"))
     }
+
+    // MARK: - 行内转义（用户原文回显）
+
+    /// 转义方与解析方必须配套：转义后的行内标记只当字面字符，反斜杠本身不进入结果。
+    /// 没有解析侧支持，转义既挡不住成对标记（行内代码只要后面还有反引号就成段），
+    /// 又会在正文里多出一个可见的反斜杠。
+    func test_escapedInlineMarkersStayLiteral() {
+        let source = "**粗** `code` [x](y) \\ 路径"
+        let segments = MarkdownDocument.inlineSegments(MarkdownRenderer.escapingInline(source))
+
+        XCTAssertTrue(
+            segments.allSatisfy { $0.style == .normal },
+            "转义后不得再产生强调 / 行内代码 / 链接片段：\(segments)"
+        )
+        XCTAssertEqual(segments.map(\.text).joined(), source, "内容必须一字不差，转义符不得残留")
+    }
+
+    /// 反斜杠后跟的不是行内标记字符时按普通文字保留，绝不吞字符（Windows 路径、LaTeX 片段都常见）
+    func test_backslashBeforePlainCharacterStaysLiteral() {
+        XCTAssertEqual(MarkdownDocument.inlineSegments("C:\\Users").map(\.text).joined(), "C:\\Users")
+        XCTAssertEqual(MarkdownDocument.inlineSegments("结尾\\").map(\.text).joined(), "结尾\\")
+    }
+
+    /// m3：失败提示回显的选中文本含行内元字符时，渲染后不得产生强调 / 行内代码 / 链接
+    @MainActor
+    func test_failureOriginalRendersUserTextLiterally() {
+        let raw = "**粗体** _斜体_ `code` [链接](https://example.com)"
+        let rendered = MarkdownRenderer.render("原文：\(AppDelegate.failureOriginal(raw))")
+
+        var hasLink = false
+        var hasEmphasisOrCode = false
+        rendered.enumerateAttributes(in: NSRange(location: 0, length: rendered.length)) { attributes, _, _ in
+            if attributes[.link] != nil { hasLink = true }
+            if let font = attributes[.font] as? NSFont {
+                let traits = NSFontManager.shared.traits(of: font)
+                if traits.contains(.boldFontMask)
+                    || font.isFixedPitch
+                    || traits.contains(.fixedPitchFontMask) {
+                    hasEmphasisOrCode = true
+                }
+            }
+        }
+
+        XCTAssertFalse(hasLink, "原文里的链接标记不得被解析成可点链接")
+        XCTAssertFalse(hasEmphasisOrCode, "原文里的 ** / _ / ` 不得被解析成强调或行内代码")
+        XCTAssertTrue(rendered.string.contains("**粗体**"), "实际：\(rendered.string)")
+        XCTAssertTrue(rendered.string.contains("_斜体_"), "实际：\(rendered.string)")
+        XCTAssertTrue(rendered.string.contains("`code`"), "实际：\(rendered.string)")
+        XCTAssertTrue(rendered.string.contains("[链接](https://example.com)"), "实际：\(rendered.string)")
+        XCTAssertFalse(rendered.string.contains("\\"), "转义用的反斜杠不得残留成可见字符")
+    }
 }

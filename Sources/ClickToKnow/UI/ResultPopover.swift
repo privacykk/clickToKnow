@@ -153,6 +153,11 @@ final class ResultPopover: NSObject {
         backdrop.autoresizingMask = [.width, .height]
         container.addSubview(backdrop)
         applyAppearance()
+        // 本类不是 NSView，没法自己 override viewDidChangeEffectiveAppearance；
+        // 改挂到容器视图上，由它把系统外观变化回调回来（不新增 NotificationCenter 观察者，与 deinit 不冲突）
+        container.onAppearanceChange = { [weak self] in
+            self?.applyAppearance()
+        }
         container.onHover = { [weak self] hovering in
             self?.hoverChanged(hovering)
         }
@@ -189,10 +194,16 @@ final class ResultPopover: NSObject {
         NotificationCenter.default.removeObserver(self)
     }
 
-    /// 跟随系统亮暗外观：背景交给材质视图自适应，这里只刷新描边快照与握把重绘
+    /// 跟随系统亮暗外观：背景交给材质视图自适应，这里只刷新描边快照与握把重绘。
+    /// 只在「上屏时」与「系统有效外观变化时」调用：流式增量每个 delta 都会重跑 layout，
+    /// 以前把外观应用挂在 layout 里，等于每个增量都白重设一次 layer 颜色与握把重绘。
     private func applyAppearance() {
-        container.layer?.backgroundColor = NSColor.clear.cgColor
-        container.layer?.borderColor = NSColor.separatorColor.cgColor
+        // 动态色解析成 CGColor 后不再跟随外观，必须在目标视图的有效外观上下文里取，
+        // 否则在外观变化回调里拿到的可能还是旧值。
+        container.effectiveAppearance.performAsCurrentDrawingAppearance {
+            container.layer?.backgroundColor = NSColor.clear.cgColor
+            container.layer?.borderColor = NSColor.separatorColor.cgColor
+        }
         // 握把用动态颜色自绘，外观变化后需要重绘（弹窗不重建，只有这里能触发）
         dragHandle.needsDisplay = true
     }
@@ -202,7 +213,7 @@ final class ResultPopover: NSObject {
     func show(
         _ attributed: NSAttributedString, at mouse: NSPoint, autoCloseAfter: TimeInterval? = 15,
         result: Interpretation? = nil, retry: (() -> Void)? = nil, toggleFavorite: (() -> Bool?)? = nil,
-        askEnabled: Bool = false
+        isFavorite: Bool = false, askEnabled: Bool = false
     ) {
         // 结果或失败提示落地：输出结束，恢复「点外部即关」的默认行为
         isReceivingOutput = false
@@ -226,7 +237,9 @@ final class ResultPopover: NSObject {
         pinButton.isHidden = result == nil
         retryButton.isHidden = retry == nil
         favoriteButton.isHidden = toggleFavorite == nil
-        styleAction(favoriteButton, symbol: "star", title: "收藏")
+        // 初始态必须与点击后的态同一套口径：复用一条已收藏的历史时，
+        // 按钮要直接显示「取消收藏」，否则用户以为没收藏、点下去却把收藏取消了
+        styleFavoriteButton(isFavorite)
         // 提问入口：设置开关 + 本次查询走 LLM 才显示；加载态/失败提示没有释义可追问
         askButton.isHidden = !askEnabled || result == nil
         speech.stopSpeaking(at: .immediate)
@@ -236,6 +249,8 @@ final class ResultPopover: NSObject {
         // 注意：这里刻意不重置 pinnedTopLeft —— 同一次查询的流式收尾/失败提示也走 show，
         // 若在此清零，用户拖动过的弹窗会在结果落地那一刻被拽回选区。新查询由调用方
         // 先调 resetPlacement()（见 AppDelegate.handleSelectedText）。
+        // 上屏前对齐一次外观：弹窗可能隔了很久才重新展示，期间系统亮暗已切换
+        applyAppearance()
         layout(attributed, at: mouse)
         addDismissMonitor()
         addKeyMonitor()
@@ -282,6 +297,7 @@ final class ResultPopover: NSObject {
         // 加载态即进入「输出中」：点外部不关，直到结果 / 失败提示落地
         isReceivingOutput = true
         lastAnchor = mouse
+        applyAppearance()
         layoutLoading(at: mouse)
         addDismissMonitor()
         addKeyMonitor()
@@ -296,10 +312,10 @@ final class ResultPopover: NSObject {
         layout(attributed, at: lastAnchor)
     }
 
-    /// 按固定宽度测高、定位并 clamp 进可视区（show 与 updateContent 共用）
+    /// 按固定宽度测高、定位并 clamp 进可视区（show 与 updateContent 共用）。
+    /// 只做几何：外观由 `applyAppearance()` 在上屏与系统外观变化时处理，
+    /// 流式增量每个 delta 都会走到这里，不能再夹带重绘。
     private func layout(_ attributed: NSAttributedString, at mouse: NSPoint) {
-        applyAppearance()
-
         let pad = Self.padding
         let textWidth = Self.maxWidth - pad * 2
 
@@ -322,9 +338,9 @@ final class ResultPopover: NSObject {
         placeContent(visibleHeight: visibleHeight, at: mouse)
     }
 
-    /// 查询中占位行的布局：占位行是固定高度的非文本视图，不参与文字测高，直接按固定高度落位
+    /// 查询中占位行的布局：占位行是固定高度的非文本视图，不参与文字测高，直接按固定高度落位。
+    /// 同样只做几何，不碰外观。
     private func layoutLoading(at mouse: NSPoint) {
-        applyAppearance()
         scrollView.isHidden = true
         loadingView.isHidden = false
         loadingView.startAnimating()
@@ -553,7 +569,13 @@ final class ResultPopover: NSObject {
             favoriteButton.isHidden = true
             return
         }
-        // 收藏选中态用黄色：与历史窗口的 Color.yellow 星标同一套心智
+        styleFavoriteButton(favorite)
+    }
+
+    /// 收藏按钮的两种态统一走这里：初始态（`show` 的 `isFavorite`）与点击后的态
+    /// （`favoriteResult`）必须同一套 symbol / 文案 / 黄色选中色，否则两边会漂移。
+    /// 收藏选中态用黄色：与历史窗口的 Color.yellow 星标同一套心智。
+    private func styleFavoriteButton(_ favorite: Bool) {
         styleAction(
             favoriteButton, symbol: favorite ? "star.fill" : "star",
             title: favorite ? "取消收藏" : "收藏", active: favorite, activeColor: .systemYellow
@@ -576,7 +598,12 @@ final class ResultPopover: NSObject {
         }
         globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard event.keyCode == 53 else { return }
-            self?.close()
+            // 与本地分支同口径：追问面板可见时由它消费 Esc（只关追问，释义保留），这里不抢。
+            // 全局监视器只看到「原应用按了 Esc」，看不到追问面板是否为 key window；
+            // 常驻模式下它不是 key window，若这里照关，close() → invalidateCurrentQuery
+            // 会把追问面板连带关掉，两个窗口一起消失。
+            guard let self, !self.escapeHandledByCompanion() else { return }
+            self.close()
         }
     }
 
@@ -791,10 +818,19 @@ private final class LoadingIndicatorView: NSView {
 private final class HoverDetectingView: NSView {
     /// 进/出回调（true = 进入）
     var onHover: ((Bool) -> Void)?
+    /// 有效外观（亮/暗）变化回调：容器视图只能自己感知到外观变化，
+    /// ResultPopover 不是 NSView，由它把回调转发给外部重新取色
+    var onAppearanceChange: (() -> Void)?
     private var trackingArea: NSTrackingArea?
 
     /// 空白处按住即可拖动窗口（正文由 NSTextView 自己处理，保留文本选择）
     override var mouseDownCanMoveWindow: Bool { true }
+
+    /// 系统亮暗外观变化：容器在窗口里，必然先于/同时于握把收到通知
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onAppearanceChange?()
+    }
 
     /// bounds 变化时重建跟踪区，保证悬停检测覆盖最新可视范围
     override func updateTrackingAreas() {

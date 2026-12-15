@@ -24,6 +24,25 @@ enum MarkdownRenderer {
         return output
     }
 
+    /// 行内元字符转义：给 `\` `` ` `` `*` `_` `[` `]` 逐个前置反斜杠，
+    /// 让直接来自用户的文本（如失败提示里回显的选中原文）只被当字面文字渲染，
+    /// 不会被解析成强调 / 行内代码 / 链接（`MarkdownDocument.inlineSegments` 会把反斜杠吃掉，
+    /// 所以转义后不会多出可见字符）。
+    ///
+    /// 只管**行内**标记：块级前缀（`#` / `>` / `-` 等）必须由调用方自行规避
+    /// （例如先压掉换行，避免元字符落到行首）。
+    static func escapingInline(_ text: String) -> String {
+        var output = ""
+        output.reserveCapacity(text.count)
+        for character in text {
+            if MarkdownDocument.escapableInlineCharacters.contains(character) {
+                output.append("\\")
+            }
+            output.append(character)
+        }
+        return output
+    }
+
     /// 块间距：列表与列表/标题之间紧凑，其他空行分隔
     private static func separator(between previous: MarkdownDocument.Block, and next: MarkdownDocument.Block) -> String {
         if case .bullet = previous, case .bullet = next { return "\n" }

@@ -488,7 +488,9 @@ final class FollowUpPanel: NSObject {
                 let message = (error as? InterpretationError)?.userMessage ?? error.localizedDescription
                 answerView.renderError(message)
                 self.transcript.scrollToBottom()
-                self.setStatus("未能回答：\(message)", isError: true)
+                // 失败原因只在对话区出现一次：状态栏再重复同一句等于让用户读两遍，
+                // 还会在面板底部长期占一行（错误气泡已经永久留在对话记录里，状态栏却只是瞬时的）。
+                self.setStatus(nil)
             }
             if self.requestGeneration == generation {
                 self.isSending = false
