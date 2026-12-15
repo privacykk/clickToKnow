@@ -58,6 +58,11 @@ final class AppStatusModel: ObservableObject {
     /// 读取热键真实注册状态；AppDelegate 装配完成后注入
     weak var selectionMonitor: SelectionMonitor?
 
+    /// 配置来源：生产恒为 `AppConfig.shared`。
+    /// 抽成闭包只为让单测能注入隔离配置（真实单例用的是真钥匙串与真 plist，不可断言）；
+    /// 默认值保证既有构造与行为完全不变。
+    var configProvider: () -> AppConfig = { AppConfig.shared }
+
     // MARK: - 修复授权的可注入依赖
     // 单测通过替换这些闭包，保证「重置 → 提示 → 打开面板」的编排可以验证而不触碰真实 TCC / AX 弹窗。
 
@@ -329,7 +334,7 @@ final class AppStatusModel: ObservableObject {
             lastRepairOutcome = nil
         }
 
-        let config = AppConfig.shared
+        let config = configProvider()
         localDictionaryOnly = config.localDictionaryOnly
         if let monitor = selectionMonitor {
             hotKeyBinding = monitor.currentBinding
@@ -341,13 +346,18 @@ final class AppStatusModel: ObservableObject {
             hotKeyPaused = false
         }
 
-        llmStatus = config.llmStatus
-        activeModel = config.activeProfile?.model ?? ""
-        activeBaseURL = config.baseURL
-        activeProtocolName = config.activeProfile?.apiProtocol.displayName ?? ""
-        profileCount = config.apiProfiles.count
-        keySource = config.apiKeySource
-        maskedKey = config.maskedAPIKey
+        // LLM 字段一次快照取回：原先逐个读 llmStatus / activeProfile / baseURL / apiProfiles /
+        // apiKeySource / maskedAPIKey，每个属性都会重新解码一次 apiProfiles JSON（实测约 8 次），
+        // 1s 轮询下纯属浪费。快照里的各字段与原读取链逐字段同口径
+        // （activeProfile / llmStatus / keySource / maskedKey 的推导与旧属性完全一致）。
+        let snapshot = config.profileSnapshot()
+        llmStatus = snapshot.llmStatus
+        activeModel = snapshot.activeProfile?.model ?? ""
+        activeBaseURL = snapshot.activeProfile?.baseURL ?? ""
+        activeProtocolName = snapshot.activeProfile?.apiProtocol.displayName ?? ""
+        profileCount = snapshot.rows.count
+        keySource = snapshot.keySource
+        maskedKey = snapshot.maskedKey
     }
 
     /// 解析当前进程可执行文件路径（解析符号链接后的真实路径）

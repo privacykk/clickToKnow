@@ -110,18 +110,29 @@ final class AppConfig {
             return (try? JSONDecoder().decode([APIProfile].self, from: data)) ?? []
         }
         set {
-            defaults.set(try? JSONEncoder().encode(newValue), forKey: Key.apiProfiles)
+            writeAPIProfiles(newValue)
             notifyLLMConfigChanged()
         }
+    }
+
+    /// 不广播地写配置列表：一次操作里的中间步骤走这里，末尾由调用方统一广播一次。
+    /// 公开 setter 仍然无条件广播（外部直接赋值的行为不变），收敛只发生在内部多步写入上。
+    private func writeAPIProfiles(_ value: [APIProfile]) {
+        defaults.set(try? JSONEncoder().encode(value), forKey: Key.apiProfiles)
     }
 
     /// 当前生效配置的 id（无选中/未设置时为 nil，activeProfile 会回退列表首项）
     var activeProfileID: UUID? {
         get { defaults.string(forKey: Key.activeProfileID).flatMap(UUID.init(uuidString:)) }
         set {
-            defaults.set(newValue?.uuidString, forKey: Key.activeProfileID)
+            writeActiveProfileID(newValue)
             notifyLLMConfigChanged()
         }
+    }
+
+    /// 不广播地写生效配置 id（语义同 `writeAPIProfiles`）
+    private func writeActiveProfileID(_ value: UUID?) {
+        defaults.set(value?.uuidString, forKey: Key.activeProfileID)
     }
 
     /// 当前生效配置：显式选中优先；选中项被删/数据损坏时回退列表第一项，避免莫名静默失能
@@ -136,6 +147,14 @@ final class AppConfig {
     /// 新增或更新配置；返回落库后的 profile（保留传入 id 幂等更新，不存在则追加）
     @discardableResult
     func upsertProfile(_ profile: APIProfile) -> APIProfile {
+        upsertProfileSilently(profile)
+        notifyLLMConfigChanged()
+        return profile
+    }
+
+    /// 不广播的 upsert：保存编辑后的配置等「一次操作多步写入」的场景用它，末尾统一广播一次。
+    @discardableResult
+    private func upsertProfileSilently(_ profile: APIProfile) -> APIProfile {
         var profiles = apiProfiles
         let isFirstProfile = profiles.isEmpty
         if let index = profiles.firstIndex(where: { $0.id == profile.id }) {
@@ -143,7 +162,7 @@ final class AppConfig {
         } else {
             profiles.append(profile)
         }
-        apiProfiles = profiles
+        writeAPIProfiles(profiles)
         // 首个配置出现时收编无主的遗留密钥：此时 owner 唯一可选，不会串给别的配置
         if isFirstProfile { assignLegacyKeyOwnerIfNeeded(to: profile.id) }
         return profile
@@ -154,6 +173,10 @@ final class AppConfig {
     }
 
     /// 修改端点来源时，保存前确认旧密钥已移除。
+    ///
+    /// 内部步骤全部走不广播写入：一次保存无论改了多少项都只在末尾广播一条
+    /// （原先换 host 分支最多连发 4 条，AppStatusModel 与 AppDelegate 会连刷多遍）。
+    /// 失败路径按「确实改动过状态」决定是否广播：密钥已写入 / 遗留存储已清掉都算改动。
     func saveEditedProfile(_ profile: APIProfile, key: String = "", sessionOnly: Bool = false) -> ProfileSaveResult {
         let profiles = apiProfiles
         if let index = profiles.firstIndex(where: { $0.id == profile.id }),
@@ -161,21 +184,30 @@ final class AppConfig {
             // 新端点使用独立账号，防止写入阶段失败或退出时把新旧密钥发送到对方的端点。
             let replacement = APIProfile(apiProtocol: profile.apiProtocol, baseURL: profile.baseURL, model: profile.model)
             guard prepareAPIKey(key, for: replacement, sessionOnly: sessionOnly) else { return .keyNotSaved }
-            guard clearAPIKey(for: profiles[index]) else {
-                _ = clearAPIKey(for: replacement)
+            // 新端点的密钥已经落库 / 进本次运行：即使后面失败，状态也已经变过
+            var changed = !key.isEmpty
+            let cleared = clearAPIKeySilently(for: profiles[index])
+            changed = changed || cleared.changed
+            guard cleared.success else {
+                // 旧端点密钥删不掉：把刚写给新端点的密钥收回来，收回本身也算一次状态改动
+                let rollback = clearAPIKeySilently(for: replacement)
+                changed = changed || rollback.changed
+                if changed { notifyLLMConfigChanged() }
                 return .oldKeyNotCleared
             }
             var updated = profiles
             updated[index] = replacement
-            apiProfiles = updated
-            if activeProfileID == profile.id { activeProfileID = replacement.id }
+            writeAPIProfiles(updated)
+            if activeProfileID == profile.id { writeActiveProfileID(replacement.id) }
             // 换端点会生成新 id：若它正被选作翻译模型，选择必须跟着换到新 id
-            if translationProfileID == profile.id { translationProfileID = replacement.id }
+            if translationProfileID == profile.id { writeTranslationProfileID(replacement.id) }
+            notifyLLMConfigChanged()
             return .saved(replacement)
         }
         guard prepareAPIKey(key, for: profile, sessionOnly: sessionOnly) else { return .keyNotSaved }
-        upsertProfile(profile)
+        upsertProfileSilently(profile)
         if !key.isEmpty, !sessionOnly { clearSupersededLegacyKey(for: profile) }
+        notifyLLMConfigChanged()
         return .saved(profile)
     }
 
@@ -189,18 +221,24 @@ final class AppConfig {
     }
 
     /// 删除配置并清理其钥匙串密钥；激活项被删时切到剩余第一项（无剩余则回到系统词典兜底）
+    /// 内部步骤走不广播写入，**一次删除只广播一条**（原先最多连发 4 条）。
     @discardableResult
     func deleteProfile(id: UUID) -> Bool {
-        guard let profile = apiProfiles.first(where: { $0.id == id }), clearAPIKey(for: profile) else {
+        guard let profile = apiProfiles.first(where: { $0.id == id }) else { return false }
+        let cleared = clearAPIKeySilently(for: profile)
+        guard cleared.success else {
+            // 密钥删不掉时配置必须留着（否则密钥悬空）；但遗留存储可能已先被清掉，
+            // 那种半途失败确实改过状态，仍要广播一次让两页状态跟上
+            if cleared.changed { notifyLLMConfigChanged() }
             return false
         }
-        apiProfiles = apiProfiles.filter { $0.id != id }
-        if activeProfileID == id {
-            activeProfileID = apiProfiles.first?.id
-        }
+        let remaining = apiProfiles.filter { $0.id != id }
+        writeAPIProfiles(remaining)
+        if activeProfileID == id { writeActiveProfileID(remaining.first?.id) }
         // 被删配置若正被选作「翻译模型」，选择随之失效并回落释义模型，
         // 否则 translationProfileID 会悬空，设置页显示一个不存在的选中项
-        if translationProfileID == id { translationProfileID = nil }
+        if translationProfileID == id { writeTranslationProfileID(nil) }
+        notifyLLMConfigChanged()
         return true
     }
 
@@ -299,14 +337,30 @@ final class AppConfig {
     }
 
     /// 清除指定配置的密钥（含归属它的遗留存储）。返回是否确认清除成功。
+    /// 只在真的动过状态时广播：删除失败而什么都没改成时不再触发全量刷新（原先用 defer 无条件广播）。
     @discardableResult
     func clearAPIKey(for profile: APIProfile) -> Bool {
-        defer { notifyLLMConfigChanged() }
+        let outcome = clearAPIKeySilently(for: profile)
+        if outcome.changed { notifyLLMConfigChanged() }
+        return outcome.success
+    }
+
+    /// 清除密钥但不广播：一次操作里的中间步骤走这里。
+    /// `changed` 记录是否真的动过状态——成功删除算，先清掉了遗留存储再失败的半途路径也算，
+    /// 调用方据此决定要不要广播（宁可多广播一次，也不能漏掉已经发生的改动）。
+    private func clearAPIKeySilently(for profile: APIProfile) -> (success: Bool, changed: Bool) {
+        var changed = false
         // 先清旧来源，避免删掉当前条目后旧值重新生效。
-        if legacyKeyApplies(to: profile.id), !clearLegacyKeyStorage() { return false }
-        guard secrets.delete(account: Self.keychainAccount(for: profile.id)) else { return false }
+        if legacyKeyApplies(to: profile.id) {
+            guard clearLegacyKeyStorage() else { return (false, changed) }
+            changed = true
+        }
+        guard secrets.delete(account: Self.keychainAccount(for: profile.id)) else {
+            return (false, changed)
+        }
+        changed = true
         _ = sessionKeyLock.withLock { sessionKeys.removeValue(forKey: profile.id) }
-        return true
+        return (true, changed)
     }
 
     // MARK: - 生效配置的只读视图（ProviderFactory / 状态页 / 测试器共用）
@@ -505,34 +559,49 @@ final class AppConfig {
     }
 
     /// 用户主动授权时重试读取，并在可行时迁移归属该配置的旧密钥。
+    /// 只在真的改变状态时广播（此前处于「需要授权」态，或把遗留密钥迁入了配置自己的条目）。
     @discardableResult
     func authorizeAPIKey(for profile: APIProfile) -> Bool {
-        defer { notifyLLMConfigChanged() }
+        let outcome = authorizeAPIKeySilently(for: profile)
+        if outcome.changed { notifyLLMConfigChanged() }
+        return outcome.authorized
+    }
+
+    /// 单个配置的授权（不广播）：批量授权靠它把 N 条广播收敛成一条。
+    private func authorizeAPIKeySilently(for profile: APIProfile) -> (authorized: Bool, changed: Bool) {
+        // 授权前的来源：只有此前不是「已可读」时才可能因为这次读取而改变状态
+        let before = storedKeySource(for: profile)
         let account = Self.keychainAccount(for: profile.id)
         switch secrets.read(account: account, allowInteraction: true) {
-        case .value: return true
-        case .inaccessible: return false
+        case .value: return (true, before != .keychain)
+        case .inaccessible: return (false, false)
         case .missing: break
         }
-        guard legacyKeyApplies(to: profile.id) else { return false }
+        guard legacyKeyApplies(to: profile.id) else { return (false, false) }
         let key: String
         switch secrets.read(account: Self.legacyKeychainAccount, allowInteraction: true) {
         case .value(let value): key = value
-        case .inaccessible: return false
+        case .inaccessible: return (false, false)
         case .missing: key = defaults.string(forKey: Key.apiKey) ?? ""
         }
-        guard !key.isEmpty else { return false }
-        return setAPIKey(key, for: profile)
+        guard !key.isEmpty else { return (false, false) }
+        guard persistAPIKey(key, for: profile) else { return (false, false) }
+        clearSupersededLegacyKey(for: profile)
+        // 密钥迁入配置自己的条目、遗留存储被清掉：状态必然变化
+        return (true, true)
     }
 
     /// 一键授权全部配置的密钥：钥匙串聚合存储后系统只需授权一条条目，
     /// 首个配置触发系统弹窗，其余配置直接命中已转正的缓存，不再挨个弹窗。
     /// 返回是否所有配置都已脱离「需要授权」态（从未存过密钥的配置不算失败）。
+    /// 整批只在真的改动过状态时广播**一条**：逐个广播会让 AppStatusModel / AppDelegate 连刷 N 遍。
     @discardableResult
     func authorizeAllAPIKeys() -> Bool {
+        var changed = false
         for profile in apiProfiles {
-            authorizeAPIKey(for: profile)
+            if authorizeAPIKeySilently(for: profile).changed { changed = true }
         }
+        if changed { notifyLLMConfigChanged() }
         return !apiProfiles.contains { storedKeySource(for: $0) == .keychainNeedsAuthorization }
     }
 
@@ -638,9 +707,14 @@ final class AppConfig {
         get { defaults.string(forKey: Key.translationProfileID).flatMap(UUID.init(uuidString:)) }
         set {
             guard newValue != translationProfileID else { return }
-            defaults.set(newValue?.uuidString, forKey: Key.translationProfileID)
+            writeTranslationProfileID(newValue)
             notifyLLMConfigChanged()
         }
+    }
+
+    /// 不广播地写翻译配置 id（语义同 `writeAPIProfiles`；公开 setter 仍是「值变化才广播」）
+    private func writeTranslationProfileID(_ value: UUID?) {
+        defaults.set(value?.uuidString, forKey: Key.translationProfileID)
     }
 
     /// 独立翻译配置：开关关闭、未选择或选中项已被删除时为 nil（调用方据此回落生效配置）。
