@@ -371,6 +371,33 @@ final class SelectionTransactionTests: XCTestCase {
         XCTAssertFalse(monitor.isProcessing)
     }
 
+    /// 事务被取代（暂停 / 新一轮取词）且期间用户自己按过 ⌘C：
+    /// 不得用旧快照覆盖用户刚复制的内容。被取代一律静默结束 —— 不交付结果、不回调失败。
+    func test_supersededTransactionWithUserCopyDoesNotRestoreSnapshot() async {
+        reader.results = [nil]
+        pasteboard.text = "用户原有内容"
+        // 模拟 ⌘C 尚未生效：第一次轮询看不到变化，进入轮询等待
+        let monitor = makeMonitor(simulateCopy: {})
+
+        let task = Task { await monitor.performSelection() }
+        await Task.yield()
+        XCTAssertEqual(pasteboard.saveCount, 1, "事务已开始")
+        XCTAssertNotNil(userCopyHandler, "事务期间应监听用户手动 ⌘C")
+
+        userCopyHandler?() // 用户按了 ⌘C
+        pasteboard.simulateCopyWrite("用户手动复制的内容")
+        monitor.setPaused(true) // 代际变化：本次事务被取代
+        scheduler.runNext()
+        await task.value
+
+        XCTAssertTrue(selected.isEmpty, "被取代的事务不得交付结果")
+        XCTAssertEqual(pasteboard.restoreCount, 0, "不得用旧快照覆盖用户新复制的内容")
+        XCTAssertEqual(pasteboard.abandonCount, 1, "只能放弃快照")
+        XCTAssertTrue(failures.isEmpty, "被取代 = 静默结束，不回调失败")
+        XCTAssertFalse(monitor.isProcessing, "放弃快照后立即释放互斥")
+        XCTAssertNil(userCopyHandler, "事务结束必须注销全局键监听")
+    }
+
     /// 悬停状态由 AutoCloseScheduler 持有，内容更新不重排倒计时（见 AutoCloseSchedulerTests 覆盖）
     func test_monitorDoesNotTouchClipboardOnAXSuccess() async {
         reader.results = [AXSelectionReader.Result(text: "word", rect: nil, context: nil)]

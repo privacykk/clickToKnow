@@ -73,4 +73,10 @@ final class GlobalHotKey {
         }
         action = nil
     }
+
+    /// 所有者释放时注销热键与事件处理器：Carbon 回调里的 `userData` 是 unretained 指针，
+    /// 不注销会让已释放对象继续被回调拿到（悬空）。`unregister()` 幂等且非 actor 隔离，deinit 内调用安全。
+    deinit {
+        unregister()
+    }
 }

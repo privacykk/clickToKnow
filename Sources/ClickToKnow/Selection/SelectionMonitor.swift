@@ -354,10 +354,18 @@ final class SelectionMonitor {
 
     /// 轮询等待复制生效（20ms 间隔，0.5s 截止）：changeCount 变化即读取、复核并条件恢复
     private func pollRead(initialCount: Int, deadline: Date, mouse: NSPoint, token: Int, target: Target) {
-        // 事务中途被暂停/新一轮取词取代：仍要把快照恢复回去，但不得再交付结果
+        // 事务中途被暂停/新一轮取词取代：仍要把快照恢复回去，但不得再交付结果。
         guard token == readToken else {
-            Log.selection.debug("取词事务已被取代，恢复剪贴板快照后放弃本次结果")
-            restoreSnapshotAndFinish()
+            // 例外：事务窗口内用户自己按过 ⌘C，剪贴板里的新内容属于用户，
+            // 此时恢复旧快照会把用户刚复制的内容盖掉 —— 只放弃快照、结束事务。
+            // 被取代一律静默结束（不回调 onFailure），与既有口径一致。
+            if userCopiedDuringTransaction {
+                Log.selection.debug("取词事务已被取代且期间用户复制过，放弃快照后结束本次事务")
+                abandonSnapshotAndFinish()
+            } else {
+                Log.selection.debug("取词事务已被取代，恢复剪贴板快照后放弃本次结果")
+                restoreSnapshotAndFinish()
+            }
             return
         }
         guard pasteboard.changeCount != initialCount else {
