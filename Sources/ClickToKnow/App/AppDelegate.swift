@@ -35,8 +35,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var selectionPopupObserver: NSObjectProtocol?
     /// 本次运行是否已自动修复过失效的辅助功能授权：只做一次，后续交给状态页 / 菜单栏手动触发
     private var didAutoRepairAccessibility = false
-    /// 当前弹窗内容来自哪条历史记录（该记录被删除时要立刻关闭，不能继续展示已删除的释义）
-    private var currentReuseSourceID: HistoryEntry.ID?
+    /// 当前弹窗内容来自哪条历史记录（该记录被删除时要立刻关闭，不能继续展示已删除的释义）。
+    /// 写成 `private(set)` 是给单测留的最小读缝：缓存命中分支的回填是否真的发生，
+    /// 只能靠观察这个状态来锁定（只测决策函数的返回值测不到「生产分支忘了回填」这类漏接）。
+    private(set) var currentReuseSourceID: HistoryEntry.ID?
 
     /// 查询代际：新查询、关闭弹窗、暂停、展示失败提示都会让旧会话失效，
     /// 过期响应（增量/成功/失败）在落到 UI 前统一校验，不再只靠「成功才换代」。
@@ -428,9 +430,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         currentReuseSourceID = nil
         if !bypassCache, let cached = cache.get(cacheKey) {
             guard querySession.isCurrent(requestID) else { return }
-            let historyID = recordHistory(cached, snapshot: snapshot, fingerprint: fingerprint)
+            // 内存缓存命中：历史归属（复用已有记录 / 写新记录 / 关掉保存历史时早退）收敛在
+            // `resolveCacheHitHistory` 一处，单测用临时目录 store + 显式开关即可直接驱动生产逻辑
+            let hit = resolveCacheHitHistory(
+                cached, snapshot: snapshot, fingerprint: fingerprint,
+                recordsQueryHistory: AppConfig.shared.recordsQueryHistory, store: .shared
+            )
             show(cached, display: displayTranslation(cached.content),
-                 at: location, historyID: historyID, retry: retry)
+                 at: location, historyID: hit.historyID, isFavorite: hit.isFavorite, retry: retry)
             return
         }
         // 内存缓存未命中：看本地历史里是否有条件完全一致的释义（关闭保存历史时一并停用）
@@ -475,8 +482,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self, self.querySession.isCurrent(requestID) else { return } // 已被新查询/关闭取代
                 self.cache.put(cacheKey, result)
                 let historyID = self.recordHistory(result, snapshot: snapshot, fingerprint: fingerprint)
-                self.show(result, display: displayTranslation(result.content),
-                          at: location, historyID: historyID, retry: retry)
+                // 截断标志只在这一刻读一次并只喂给展示层：缓存与历史存的是不带提示的 result，
+                // 复用旧结果时也就不会带着一句过期的「已达长度上限」。
+                // 流式增量期间刻意不加：finish_reason 往往在最后一帧才到，中途加会让提示闪一下又消失。
+                let reachedLengthLimit = (provider as? any OutputTruncationReporting)?.reachedOutputLengthLimit ?? false
+                // 新写入的记录必然未收藏；复用历史时才会带出已有的收藏态（见缓存命中 / 历史复用两条路径）
+                self.show(
+                    result,
+                    display: displayTranslation(Self.displayBody(result.content, reachedLengthLimit: reachedLengthLimit)),
+                    at: location, historyID: historyID, isFavorite: false, retry: retry
+                )
             } catch is CancellationError {
                 // 弹窗已关闭或已被新查询取代：静默丢弃，不展示错误
             } catch {
@@ -494,15 +509,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// 内存缓存命中时的历史归属结果：弹窗收藏按钮的定位 id 与初始态必须同源。
+    struct CacheHitHistory: Equatable {
+        /// 收藏按钮定位用的记录 id（关掉「保存查询历史」时为 nil，按钮不出现）
+        let historyID: HistoryEntry.ID?
+        /// 按钮初始态：复用已有记录时必须如实反映那条记录的收藏状态
+        let isFavorite: Bool
+        /// 本次是否复用了已有记录（true = 没有写新行）
+        let reusesExistingRecord: Bool
+    }
+
+    /// 内存缓存命中分支的历史归属：同一指纹已有记录就复用它的 id（不再追加一行），
+    /// 未命中才写新记录；关掉「保存查询历史」时不查也不写，保持原有早退行为。
+    /// 复用已有记录时**不更新** `queriedAt`（不调 `add`），与历史复用路径同一口径，
+    /// 否则会打乱「最近查询」排序。
+    ///
+    /// 依赖显式入参而不是 `AppConfig.shared` / `HistoryStore.shared`：单测据此用临时目录 store
+    /// 与显式开关直接驱动这段生产逻辑，不必复写一份同源判定。
+    @discardableResult
+    func resolveCacheHitHistory(
+        _ cached: Interpretation, snapshot: QuerySnapshot, fingerprint: String,
+        recordsQueryHistory: Bool, store: HistoryStore
+    ) -> CacheHitHistory {
+        // 「弹窗此刻展示的是哪条历史记录」由本方法独占：先清空，只有真的复用了已有记录才回填，
+        // 避免上一轮查询的来源 id 残留
+        currentReuseSourceID = nil
+        guard recordsQueryHistory else {
+            return CacheHitHistory(historyID: nil, isFavorite: false, reusesExistingRecord: false)
+        }
+        if let reused = store.reusableEntry(fingerprint: fingerprint) {
+            attachThreadID(to: reused.id)
+            // 复用来源 id 必须回填：`observeHistoryRemovals` 靠它判断「正在展示的这条被删了」。
+            // 漏设的后果是用户在历史窗口删掉该记录后弹窗仍展示已删除的释义、收藏按钮点击后静默消失，
+            // 追问挂靠的 threadID 也会指向已删记录而变成孤儿追问。
+            currentReuseSourceID = reused.id
+            return CacheHitHistory(
+                historyID: reused.id, isFavorite: reused.isFavorite, reusesExistingRecord: true
+            )
+        }
+        let id = writeHistory(cached, snapshot: snapshot, fingerprint: fingerprint, store: store)
+        return CacheHitHistory(historyID: id, isFavorite: false, reusesExistingRecord: false)
+    }
+
     /// 把成功释义落历史（关闭保存历史时跳过），返回记录 id 供弹窗收藏按钮定位。
     /// 同时把它记作追问的挂靠词条：之后对这条释义的每轮追问都归到同一个词条下
     private func recordHistory(
         _ result: Interpretation, snapshot: QuerySnapshot, fingerprint: String
     ) -> HistoryEntry.ID? {
         guard AppConfig.shared.recordsQueryHistory else { return nil }
-        let id = HistoryStore.shared.add(result, model: snapshot.historyModel, fingerprint: fingerprint)
-        pendingFollowUp?.threadID = id
+        return writeHistory(result, snapshot: snapshot, fingerprint: fingerprint, store: .shared)
+    }
+
+    /// 真正写一条释义记录并回填追问挂靠词条（新查询与缓存命中两条写入路径共用，
+    /// 漏回填任何一条都会让后续追问变成找不到词条的孤儿记录）
+    private func writeHistory(
+        _ result: Interpretation, snapshot: QuerySnapshot, fingerprint: String, store: HistoryStore
+    ) -> HistoryEntry.ID {
+        let id = store.add(result, model: snapshot.historyModel, fingerprint: fingerprint)
+        attachThreadID(to: id)
         return id
+    }
+
+    /// 把当前释义对应的历史记录 id 记作追问的挂靠词条（多轮追问归到同一条记录下）。
+    /// 三条展示路径都走这里：新查询写历史、内存缓存命中复用已有记录、历史复用；
+    /// 漏掉任何一条都会让后续追问变成找不到词条的孤儿记录。
+    private func attachThreadID(to id: HistoryEntry.ID) {
+        pendingFollowUp?.threadID = id
     }
 
     /// 展示来自本地历史的释义：标注来源与时间，不再追加重复记录。
@@ -512,7 +584,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         at location: NSPoint, retry: @escaping () -> Void
     ) {
         // 复用的历史条目就是这次追问的挂靠词条：追问继续归到同一条记录下
-        pendingFollowUp?.threadID = entry.id
+        attachThreadID(to: entry.id)
         let stamp = entry.date.formatted(date: .abbreviated, time: .shortened)
         let note = "_来自本地历史（\(stamp)）_"
         // 历史里只存译文：开了原文对照时用当前选区补回原文，来源提示仍置顶
@@ -529,27 +601,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover?.show(
             display, at: location, result: interpretation, retry: retry,
             toggleFavorite: { HistoryStore.shared.toggleFavorite(id: entry.id) },
+            isFavorite: entry.isFavorite,
             askEnabled: followUpAvailable
         )
     }
 
     /// 展示结果：`display` 已按「原文 / 译文对照」规则排好；
     /// 复制与朗读仍读 `result`（只含译文内容），历史也只在 `recordHistory` 里存译文。
+    /// `isFavorite` 必须与 `historyID` 取自同一条记录：按钮初始态要如实反映那条记录的收藏状态。
     private func show(
         _ result: Interpretation, display: NSAttributedString, at location: NSPoint,
-        historyID: HistoryEntry.ID?, retry: @escaping () -> Void
+        historyID: HistoryEntry.ID?, isFavorite: Bool, retry: @escaping () -> Void
     ) {
         popover?.show(display, at: location, result: result, retry: retry,
                       toggleFavorite: historyID.map { id in { HistoryStore.shared.toggleFavorite(id: id) } },
+                      isFavorite: isFavorite,
                       askEnabled: followUpAvailable)
     }
 
-    /// 「提问」入口是否展示：设置开关打开、本次释义有可追问的素材，且所用 Provider 真的能追问。
+    /// 展示层截断提示：译文被模型的输出长度上限截断时追加在译文末尾。
+    /// 刻意做成只进 `display` 的文案：缓存键 / 指纹 / 历史内容都不含它，
+    /// 否则一次截断会被固化成「这条释义永远不完整」，下次复用旧结果时仍在误导用户。
+    static let outputLengthLimitHint = "（已达长度上限，译文可能不完整）"
+
+    /// 展示正文：命中长度上限时在译文末尾追加提示。
+    /// 纯函数（不读 Provider、不碰缓存与历史），便于单测锁定「提示只在展示层」这条硬边界。
+    static func displayBody(_ content: String, reachedLengthLimit: Bool) -> String {
+        guard reachedLengthLimit else { return content }
+        return content + "\n\n" + outputLengthLimitHint
+    }
+
+    /// 「提问」入口是否展示：设置开关打开、本次释义有可追问的素材，且所用协议真的能追问。
     /// 翻译专用协议（B 站翻译）不实现 `FollowUpAsking`，此时入口必须藏起来——
     /// 只按 `usesLLM` 判断会露出一个点了没反应的按钮。
+    /// 改读 `ProviderFactory` 的协议能力表做静态判定：只为判断一个按钮的显隐就装配
+    /// Provider + URLSession 太浪费，流式长文本的每个增量都会重算一次。
     private var followUpAvailable: Bool {
         guard AppConfig.shared.showsFollowUpPrompt, let pending = pendingFollowUp else { return false }
-        return ProviderFactory.makeFollowUpAsker(pending.snapshot) != nil
+        return ProviderFactory.supportsFollowUp(pending.snapshot)
     }
 
     // MARK: - 对选中内容提问
@@ -614,10 +703,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     请到菜单栏「设置… → 大模型」完成配置；若已开启「翻译使用独立模型」，请检查所选翻译模型是否可用。修正后点「重新查询」。
     """
 
-    /// 展示失败提示：附设置入口指引，便于自查配置
+    /// 失败提示里回显原文的字符上限：选区可能是整段长文，全量回显会把弹窗撑成好几屏。
+    private static let failureOriginalLimit = 80
+
+    /// 失败提示里回显的原文：压掉换行与多余空白后限长，超出部分截断加省略号，最后做行内转义。
+    /// 换行必须压掉——原文里的换行会把它拆成好几段 Markdown，提示的段落结构就乱了；
+    /// 行内元字符必须转义——选区里的 `**x**`、`` `x` ``、`[x](y)` 否则会被解析成强调 / 代码 / 链接，
+    /// 原文反而读不出来。限长按**转义前**的字符数算，转义只多出不可见的反斜杠。
+    /// 提升为 internal static 只为让单测能直接锁定「渲染后不产生强调 / 链接」。
+    static func failureOriginal(_ text: String) -> String {
+        let collapsed = text
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let limited = collapsed.count > failureOriginalLimit
+            ? String(collapsed.prefix(failureOriginalLimit)) + "…"
+            : collapsed
+        return MarkdownRenderer.escapingInline(limited)
+    }
+
+    /// 展示失败提示：标题只留通用文案，原文另起普通字重段落并限长，附设置入口指引便于自查配置。
+    /// 原文不再进加粗标题：长选区会把加粗标题撑成一大块，真正该看的失败原因反而被挤到弹窗外。
     private func showFailure(_ message: String, for text: String, at location: NSPoint, retry: @escaping () -> Void) {
         let hint = """
-        **未能查询：\(text)**
+        **未能查询**
+
+        原文：\(Self.failureOriginal(text))
 
         \(message)
 

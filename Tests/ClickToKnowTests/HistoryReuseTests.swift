@@ -44,6 +44,15 @@ final class HistoryReuseTests: XCTestCase {
         )
     }
 
+    /// 与测试指纹口径一致的查询快照：走 LLM，历史归属模型名为 deepseek-chat。
+    /// 快照是纯值（`AppConfig.llmStatus` 是静态纯函数），构造它不会碰真实配置与钥匙串。
+    private func makeSnapshot() -> QuerySnapshot {
+        QuerySnapshot(
+            profileID: profileID, apiProtocol: .openAICompatible,
+            baseURL: "https://api.example.com/v1", model: "deepseek-chat", apiKey: "sk-test"
+        )
+    }
+
     // MARK: - 指纹本身
 
     func test_fingerprintStableAndCoversEveryDimension() {
@@ -203,5 +212,135 @@ final class HistoryReuseTests: XCTestCase {
         config.reusesQueryHistory = false
         XCTAssertFalse(config.reusesQueryHistory)
         XCTAssertFalse(AppConfig(defaults: defaults, secrets: TestHelpers.InMemorySecretStore()).reusesQueryHistory, "重启后保留")
+    }
+
+    // MARK: - 内存缓存命中的历史归属（直接驱动 AppDelegate 生产分支）
+
+    /// 同一词条两次内存缓存命中：历史只增一行，第二次拿到的仍是第一次那条记录的 id。
+    /// 驱动的是 `AppDelegate.resolveCacheHitHistory` 本体（生产分支唯一的历史归属决策点），
+    /// 不再在测试里复写一份同源判定。
+    func test_repeatedCacheHitKeepsSingleHistoryRow() {
+        let appDelegate = AppDelegate()
+        let fp = fingerprint("helm")
+        let cached = Interpretation(term: "helm", content: "包管理器", source: .llm)
+
+        let first = appDelegate.resolveCacheHitHistory(
+            cached, snapshot: makeSnapshot(), fingerprint: fp, recordsQueryHistory: true, store: store
+        )
+        let second = appDelegate.resolveCacheHitHistory(
+            cached, snapshot: makeSnapshot(), fingerprint: fp, recordsQueryHistory: true, store: store
+        )
+
+        XCTAssertFalse(first.reusesExistingRecord, "首次命中时还没有可复用记录，必须写新行")
+        XCTAssertTrue(second.reusesExistingRecord, "第二次命中必须复用原记录，而不是再写一行")
+        XCTAssertEqual(second.historyID, first.historyID, "两次命中的收藏按钮必须指向同一条记录")
+        XCTAssertEqual(store.entries.count, 1, "同一词条两次内存缓存命中，历史只增一行")
+    }
+
+    /// M1：复用已有记录时必须回填 `currentReuseSourceID`。
+    /// `observeHistoryRemovals` 靠它认出「正在展示的这条被删了」——漏回填时弹窗会继续展示
+    /// 已删除的释义、收藏按钮点击后静默消失、追问挂靠的 threadID 指向已删记录。
+    /// 反向也要锁住：写新记录时不得残留上一轮的复用来源 id。
+    func test_cacheHitReuseBackfillsReuseSourceID() throws {
+        let appDelegate = AppDelegate()
+        let fp = fingerprint("helm")
+        let cached = Interpretation(term: "helm", content: "包管理器", source: .llm)
+
+        let written = appDelegate.resolveCacheHitHistory(
+            cached, snapshot: makeSnapshot(), fingerprint: fp, recordsQueryHistory: true, store: store
+        )
+        XCTAssertNil(appDelegate.currentReuseSourceID, "写新记录时不得残留复用来源 id")
+
+        let reused = try XCTUnwrap(store.reusableEntry(fingerprint: fp))
+        let hit = appDelegate.resolveCacheHitHistory(
+            cached, snapshot: makeSnapshot(), fingerprint: fp, recordsQueryHistory: true, store: store
+        )
+
+        XCTAssertTrue(hit.reusesExistingRecord)
+        XCTAssertEqual(hit.historyID, reused.id)
+        XCTAssertEqual(written.historyID, reused.id, "第二次命中复用的就是第一次写下的那条")
+        XCTAssertEqual(
+            appDelegate.currentReuseSourceID, reused.id,
+            "复用来源 id 必须回填，否则历史窗口删掉这条记录时弹窗不会失效"
+        )
+    }
+
+    /// 复用已有记录时收藏作用在原记录上：不新增历史行，也不更新 queriedAt。
+    /// 末尾的对照组走真实写入路径（新记录插到最前），证明上面的断言不是恒真。
+    func test_favoriteOnReusedEntryTargetsOriginalRecord() throws {
+        let appDelegate = AppDelegate()
+        let fp = fingerprint("helm")
+        let originalID = addEntry("helm", content: "包管理器", fingerprint: fp)
+        let originalDate = try XCTUnwrap(store.entries.first).date
+        XCTAssertEqual(store.toggleFavorite(id: originalID), true)
+
+        let hit = appDelegate.resolveCacheHitHistory(
+            Interpretation(term: "helm", content: "包管理器", source: .llm),
+            snapshot: makeSnapshot(), fingerprint: fp, recordsQueryHistory: true, store: store
+        )
+        let hitID = try XCTUnwrap(hit.historyID)
+
+        XCTAssertTrue(hit.reusesExistingRecord)
+        XCTAssertEqual(hitID, originalID, "复用命中的必须是原记录（id 与 isFavorite 必须同源）")
+        XCTAssertTrue(hit.isFavorite, "按钮初始态要能读到原记录的真实收藏态")
+        XCTAssertEqual(store.toggleFavorite(id: hitID), false, "再点一次取消收藏，作用在同一记录上")
+        XCTAssertEqual(store.entries.count, 1, "复用不得新增历史行")
+        XCTAssertEqual(try XCTUnwrap(store.entries.first).date, originalDate, "复用不更新 queriedAt")
+
+        // 对照组：换成没有可复用记录的指纹就真的走写入路径——新记录插到最前、id 不同于原记录。
+        // 复用分支若误调了 `add`，上面「行数不变 / 时间不变」两条断言就会被它推翻。
+        let written = appDelegate.resolveCacheHitHistory(
+            Interpretation(term: "ingress", content: "入口", source: .llm),
+            snapshot: makeSnapshot(), fingerprint: fingerprint("ingress"),
+            recordsQueryHistory: true, store: store
+        )
+        XCTAssertFalse(written.reusesExistingRecord)
+        XCTAssertEqual(store.entries.first?.id, written.historyID, "写入路径必须把新记录插到最前")
+        XCTAssertNotEqual(written.historyID, originalID)
+    }
+
+    /// 关掉「保存查询历史」时缓存命中分支必须早退：不查也不写，收藏按钮不出现，
+    /// 也不得把已有记录当成正在展示的复用来源
+    func test_cacheHitSkipsHistoryWhenRecordsQueryHistoryDisabled() {
+        let appDelegate = AppDelegate()
+        let fp = fingerprint("helm")
+        _ = addEntry("helm", content: "包管理器", fingerprint: fp)
+
+        let hit = appDelegate.resolveCacheHitHistory(
+            Interpretation(term: "helm", content: "包管理器", source: .llm),
+            snapshot: makeSnapshot(), fingerprint: fp, recordsQueryHistory: false, store: store
+        )
+
+        XCTAssertNil(hit.historyID, "关掉保存历史时收藏按钮不得出现")
+        XCTAssertFalse(hit.isFavorite)
+        XCTAssertFalse(hit.reusesExistingRecord)
+        XCTAssertNil(appDelegate.currentReuseSourceID, "不得把已有记录当成正在展示的复用来源")
+        XCTAssertEqual(store.entries.count, 1, "既不查也不写：历史行数不变")
+    }
+
+    /// store 自身不做指纹去重（重复 add 会多出一行）：
+    /// 「不重复写」只能由调用方在写入前先查索引，这也是缓存命中路径必须先查的原因
+    func test_storeDoesNotDeduplicateOnItsOwn() {
+        let fp = fingerprint("helm")
+        _ = addEntry("helm", content: "包管理器", fingerprint: fp)
+        _ = addEntry("helm", content: "包管理器", fingerprint: fp)
+
+        XCTAssertEqual(store.entries.count, 2, "store 不自带去重：去重责任在调用方")
+        XCTAssertEqual(store.reusableEntry(fingerprint: fp)?.id, store.entries.first?.id, "索引仍指向最新一条")
+    }
+
+    /// 追问记录指纹留空：既不进复用索引，也不会顶替同词条的释义记录
+    /// （否则缓存命中去重会挑到追问那条，收藏与挂靠都会落到错误记录上）
+    func test_followUpEntryWithoutFingerprintDoesNotShadowRootRecord() {
+        let fp = fingerprint("helm")
+        let rootID = addEntry("helm", content: "包管理器", fingerprint: fp)
+        store.add(
+            Interpretation(term: "它怎么用？", content: "_针对：helm_ 先安装再 init", source: .llm),
+            model: "deepseek-chat", fingerprint: nil, threadID: rootID
+        )
+
+        XCTAssertEqual(store.entries.count, 2)
+        XCTAssertEqual(store.reusableEntry(fingerprint: fp)?.id, rootID, "追问记录不得顶替词条记录")
+        XCTAssertEqual(store.reusableEntryCount, 1, "追问记录不进复用索引")
     }
 }
