@@ -57,9 +57,22 @@ struct HistoryView: View {
     @State private var expandedOriginalThreads: Set<HistoryEntry.ID> = []
     /// 侧栏显隐自管：不依赖原生开关的隐式状态，折叠后工具栏按钮保证能再展开
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    /// 历史列表与年度热力图共用同一窗口和同一份 entries，不新增第二套数据订阅
+    @State private var page: Page = .history
+    /// 待确认删除的词条（非 nil 时弹二次确认）：删除会级联删掉全部追问，不可恢复
+    @State private var pendingDeletion: HistoryListing.Thread?
+    /// 最近一次用键盘 ← 折叠的分组：选中项被移出折叠组后，→ 仍能把它展开回来
+    @State private var lastCollapsedDay: Date?
+    /// 当前生效的高亮关键词：随 listing 一起重算（不在 body 里反复拆词），
+    /// 只在筛选关键词变化时更新，避免每次渲染都重新切分可见行文本
+    @State private var highlightKeywords: [String] = []
 
     var body: some View {
-        splitView
+        VStack(spacing: 0) {
+            pageSwitcher
+            Divider()
+            content
+        }
             .frame(minWidth: 760, minHeight: 480)
             .toolbar { toolbarContent }
             .confirmationDialog("清空全部历史记录？", isPresented: $pendingClear) {
@@ -68,7 +81,25 @@ struct HistoryView: View {
             } message: {
                 Text("删除后无法恢复；已经导出的文件不受影响。")
             }
-            .background(shortcutCatcher)
+            // 删除词条会级联删掉全部追问且不可恢复：详情按钮 / 行内按钮 / ⌫ / 右键菜单
+            // 统一走二次确认（单轮追问的删除仍即点即删，影响面小）
+            .confirmationDialog(
+                Text(deleteDialogTitle),
+                isPresented: Binding(
+                    get: { pendingDeletion != nil },
+                    set: { if !$0 { pendingDeletion = nil } }
+                ),
+                presenting: pendingDeletion
+            ) { thread in
+                Button(thread.hasRounds ? "删除词条及 \(thread.rounds.count) 轮追问" : "删除", role: .destructive) {
+                    delete(thread)
+                    pendingDeletion = nil
+                }
+                Button("取消", role: .cancel) { pendingDeletion = nil }
+            } message: { thread in
+                Text(deleteDialogMessage(for: thread))
+            }
+            .background(pageShortcutCatcher)
             .onAppear { reload() }
             .onChange(of: query) { newValue in scheduleQuery(newValue) }
             .onChange(of: filter) { _ in
@@ -111,6 +142,74 @@ struct HistoryView: View {
         } detail: {
             detail
         }
+    }
+
+    /// 页面主体：热力图只读父视图的历史镜像，通过闭包回到既有线程详情
+    @ViewBuilder
+    private var content: some View {
+        switch page {
+        case .history:
+            splitView
+        case .heatmap:
+            HeatmapView(
+                entries: entries,
+                loadWarning: loadWarning,
+                blockedReason: blockedReason,
+                isPreparing: isPreparingHistory,
+                onOpenEntry: openFromHeatmap,
+                onRetry: { HistoryStore.shared.retryPreparation() }
+            )
+        }
+    }
+
+    /// 页面切换：正文顶部的紧凑胶囊分段。
+    /// AppKit 壳窗口的 .principal 工具项实机不渲染，入口必须留在正文里（实机事故），
+    /// 所以这里用自绘分段而不是系统 segmented：去掉冗余的「页面」标签、带上图标，
+    /// 整条压到一行胶囊，把垂直空间让给列表。
+    private var pageSwitcher: some View {
+        HStack(spacing: 2) {
+            ForEach(Page.allCases) { item in
+                pageTab(item)
+            }
+        }
+        .padding(3)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: CTKRadius.control + 1))
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 6)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("历史窗口页面")
+    }
+
+    /// 单个页面标签：选中态用控件底色 + 细描边提出来，未选中态只留次要色文字，
+    /// 悬停给一档浅底反馈（`.plain` 按钮样式没有自带 hover）
+    private func pageTab(_ item: Page) -> some View {
+        let isActive = page == item
+        return Button {
+            withAnimation(.easeInOut(duration: CTKAnimation.normal)) { page = item }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: item.icon)
+                    .font(.system(size: CTKFont.secondary, weight: .semibold))
+                Text(item.title)
+                    .font(.callout.weight(isActive ? .semibold : .regular))
+            }
+            .foregroundStyle(isActive ? Color.primary : Color.secondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: CTKRadius.small + 1)
+                    .fill(isActive ? Color(nsColor: .controlBackgroundColor) : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: CTKRadius.small + 1)
+                    .strokeBorder(isActive ? Color.primary.opacity(0.10) : Color.clear)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: CTKRadius.small + 1))
+        }
+        .buttonStyle(.plain)
+        .help(item.title)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
     // MARK: - 左侧列表
@@ -249,6 +348,14 @@ struct HistoryView: View {
                 }
                 .buttonStyle(.plain)
                 .help("清空搜索")
+            } else if !searchFocused {
+                // 空且未聚焦时提示快捷键：侧栏内没有工具栏搜索框，入口全靠 ⌘F
+                Text("⌘F")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 4))
             }
         }
         .padding(.horizontal, 9)
@@ -263,6 +370,18 @@ struct HistoryView: View {
                 )
         )
         .animation(.easeInOut(duration: CTKAnimation.quick), value: searchFocused)
+        .onExitCommand { escapeSearch() }
+    }
+
+    /// Esc：有内容先清空，没内容则收焦点。
+    /// 收焦点必须推迟到下一轮 runloop：Esc 此刻仍在字段编辑器内处理，
+    /// 同步赋值会被随后的编辑状态覆盖回去（与设置页数值框同一教训）。
+    private func escapeSearch() {
+        if !query.isEmpty {
+            clearQuery()
+        } else {
+            DispatchQueue.main.async { searchFocused = false }
+        }
     }
 
     /// 来源胶囊筛选条：来源三档 + 收藏星标开关，右侧一键重置
@@ -301,6 +420,7 @@ struct HistoryView: View {
                 .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 3)
+                .frame(height: Self.chipHeight)
                 .background(
                     isActive
                         ? Color.accentColor.opacity(0.15)
@@ -331,6 +451,7 @@ struct HistoryView: View {
                 .foregroundStyle(favoritesOnly ? CTKColor.favorite : Color.secondary)
                 .padding(.horizontal, CTKSpacing.m)
                 .padding(.vertical, CTKSpacing.s)
+                .frame(height: Self.chipHeight)
                 .background(
                     favoritesOnly
                         ? CTKColor.favorite.opacity(0.18)
@@ -368,12 +489,45 @@ struct HistoryView: View {
             .listStyle(.sidebar)
             .onAppear { listProxy = proxy }
             .onDisappear { listProxy = nil }
-            .onMoveCommand { direction in moveSelection(direction) }
+            .onMoveCommand { direction in
+                switch direction {
+                case .up, .down: moveSelection(direction)
+                case .left: collapseSelectedSection()
+                case .right: expandSelectedSection()
+                default: break
+                }
+            }
             .onDeleteCommand {
                 guard let thread = selectedThread else { return }
-                delete(thread)
+                requestDelete(thread)
             }
         }
+    }
+
+    /// ← 折叠选中项所在的日期分组：选中项若被藏进折叠组，就交给紧邻的可见行，
+    /// 避免列表里高亮消失、右侧详情却还开着上一条（同时记住这次折叠，→ 能展开回来）
+    private func collapseSelectedSection() {
+        guard let selection, let sectionID = listing.sectionID(containing: selection) else { return }
+        guard !collapsedDays.contains(sectionID) else { return }
+        let fallback = listing.fallbackSelection(
+            hiding: sectionID, current: selection, collapsedDays: collapsedDays
+        )
+        withAnimation(.easeInOut(duration: 0.18)) {
+            collapsedDays.insert(sectionID)
+            lastCollapsedDay = sectionID
+            if let fallback { self.selection = fallback }
+        }
+    }
+
+    /// → 展开分组：优先展开选中项所在组；选中项已被 ← 移出折叠组时，展开最近一次折叠的那一组
+    private func expandSelectedSection() {
+        if let selection, let sectionID = listing.sectionID(containing: selection),
+           collapsedDays.contains(sectionID) {
+            withAnimation(.easeInOut(duration: 0.18)) { _ = collapsedDays.remove(sectionID) }
+            return
+        }
+        guard let last = lastCollapsedDay, collapsedDays.contains(last) else { return }
+        withAnimation(.easeInOut(duration: 0.18)) { _ = collapsedDays.remove(last) }
     }
 
     /// 方向键在「展开中的线程」里上下移动选中项（折叠组内的行不可见，不参与导航）。
@@ -393,8 +547,8 @@ struct HistoryView: View {
         listProxy?.scrollTo(rows[next].id, anchor: nil)
     }
 
-    /// 分组标题行：统一强调色浅底色带（不再按天轮转色相，避免与来源色 / 收藏黄抢眼），
-    /// 箭头常显指示折叠态，悬停提亮 + 小手光标，点击折叠/展开。无 tag 不参与选中；不透明底色遮掉原生行高亮。
+    /// 分组标题行：淡强调色色带（不再常驻描边），箭头常显指示折叠态，
+    /// 悬停才提亮并换小手光标，点击折叠 / 展开。无 tag 不参与选中；不透明底色遮掉原生行高亮。
     /// 行内边距与条目行共用 `Self.listRowInsets` + 同一档水平 padding：两行的色带 / 卡片同宽，
     /// 不会出现「标题比内容窄一截」的错位（实机反馈）。
     private func groupHeader(_ section: HistoryListing.DaySection) -> some View {
@@ -404,7 +558,7 @@ struct HistoryView: View {
         return HStack(spacing: 7) {
             Image(systemName: "chevron.down")
                 .font(.system(size: CTKFont.badge, weight: .bold))
-                .foregroundStyle(tint)
+                .foregroundStyle(hovered ? tint : Color.secondary)
                 .rotationEffect(.degrees(collapsed ? -90 : 0))
             Text(section.title)
                 .font(.system(size: 13, weight: .semibold))
@@ -415,7 +569,7 @@ struct HistoryView: View {
                 .foregroundStyle(tint)
                 .padding(.horizontal, 7)
                 .padding(.vertical, CTKSpacing.xs)
-                .background(tint.opacity(0.18), in: Capsule())
+                .background(tint.opacity(0.14), in: Capsule())
         }
         .padding(.horizontal, CTKSpacing.s)
         .padding(.vertical, 6)
@@ -423,12 +577,12 @@ struct HistoryView: View {
             ZStack {
                 // 不透明底：遮住 sidebar 原生悬停/选中高亮，色带观感才干净
                 RoundedRectangle(cornerRadius: CTKRadius.small).fill(Color(nsColor: .windowBackgroundColor))
-                RoundedRectangle(cornerRadius: CTKRadius.small).fill(tint.opacity(hovered ? 0.18 : 0.10))
+                RoundedRectangle(cornerRadius: CTKRadius.small).fill(tint.opacity(hovered ? 0.13 : 0.06))
             }
         )
         .overlay(
             RoundedRectangle(cornerRadius: CTKRadius.small)
-                .strokeBorder(tint.opacity(hovered ? 0.28 : 0.12))
+                .strokeBorder(tint.opacity(hovered ? 0.22 : 0))
         )
         .contentShape(RoundedRectangle(cornerRadius: CTKRadius.small))
         .listRowInsets(Self.listRowInsets)
@@ -461,22 +615,30 @@ struct HistoryView: View {
     /// 否则在带行内边距的 sidebar 样式下标题会比内容窄一截（实机反馈）。
     private static let listRowInsets = EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8)
 
+    /// 筛选胶囊统一高度：来源胶囊与收藏胶囊原本各自算内边距，文字与图标行高不同，
+    /// 并排时一颗高一颗矮，统一后才是同一条胶囊栏。
+    private static let chipHeight: CGFloat = 22
+
     /// 单行（一个词条）：来源徽标 + 词条/时间、来源与模型、释义首行预览、追问轮数；
-    /// 追问不再各占一行——行右侧的「N 轮追问」胶囊提示详情里还有多轮对话可读
+    /// 追问不再各占一行——行右侧的「N 轮追问」胶囊提示详情里还有多轮对话可读。
+    /// 悬停时右上角的时间换成收藏 / 删除快捷按钮（不必再走右键菜单），搜索关键词在标题与预览里高亮。
     private func row(_ thread: HistoryListing.Thread) -> some View {
         let entry = thread.primaryEntry
         let source = entry.map(Self.presentation(of:))
+        let isHovered = hoveredID == thread.id
         return HStack(alignment: .top, spacing: CTKSpacing.m) {
             if let source {
                 sourceBadge(source)
                     .padding(.top, 1)
             }
             VStack(alignment: .leading, spacing: CTKSpacing.xs) {
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                HStack(alignment: .center, spacing: 5) {
                     // 长文本词条在列表里同样只取首行预览，保证截断处带省略号而不是被换行硬切
-                    Text(thread.hasLongTitle ? thread.compactTitle : thread.title)
-                        .font(.system(size: 13, weight: .semibold))
-                        .lineLimit(1)
+                    highlightedText(
+                        thread.hasLongTitle ? thread.compactTitle : thread.title,
+                        font: .system(size: 13, weight: .semibold)
+                    )
+                    .lineLimit(1)
                     if thread.isFavorite {
                         Image(systemName: "star.fill")
                             .font(.system(size: CTKFont.badge))
@@ -484,9 +646,17 @@ struct HistoryView: View {
                             .foregroundStyle(CTKColor.favorite)
                     }
                     Spacer(minLength: 6)
-                    Text(thread.latestDate.formatted(date: .omitted, time: .shortened))
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                    // 时间与快捷按钮叠在同一格：悬停时按钮浮出，标题不会被挤窄
+                    ZStack(alignment: .trailing) {
+                        Text(thread.latestDate.formatted(date: .omitted, time: .shortened))
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .opacity(isHovered ? 0 : 1)
+                        if isHovered {
+                            rowActions(thread)
+                        }
+                    }
+                    .frame(width: Self.rowActionWidth, alignment: .trailing)
                 }
 
                 HStack(spacing: 6) {
@@ -503,8 +673,7 @@ struct HistoryView: View {
 
                 let preview = entry.flatMap { listing.previews[$0.id] } ?? ""
                 if !preview.isEmpty {
-                    Text(preview)
-                        .font(.caption)
+                    highlightedText(preview, font: .caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -517,8 +686,13 @@ struct HistoryView: View {
                 .fill(
                     selection == thread.id
                         ? CTKColor.selectedFill
-                        : Color.primary.opacity(hoveredID == thread.id ? 0.05 : 0)
+                        : Color.primary.opacity(isHovered ? 0.05 : 0)
                 )
+        )
+        // 选中态再描一圈细边：只靠浅底色在长列表里不够醒目
+        .overlay(
+            RoundedRectangle(cornerRadius: CTKRadius.small)
+                .strokeBorder(selection == thread.id ? Color.accentColor.opacity(0.35) : Color.clear)
         )
         // 与分组标题共用同一套行内边距：色带与卡片同宽同起点；
         // 原生分隔线与行背景一并去掉，圆角卡片才不会被拉成整行方条
@@ -544,9 +718,73 @@ struct HistoryView: View {
             Button(thread.isFavorite ? "取消收藏" : "收藏") { toggleFavorite(thread) }
             Divider()
             Button(thread.hasRounds ? "删除词条及 \(thread.rounds.count) 轮追问" : "删除", role: .destructive) {
-                delete(thread)
+                requestDelete(thread)
             }
         }
+    }
+
+    /// 行内快捷操作：悬停时浮出，收藏 / 删除不必再走右键菜单。
+    /// 点击时顺手选中该行：即使父级的 onTapGesture 一并触发，语义也保持一致。
+    private func rowActions(_ thread: HistoryListing.Thread) -> some View {
+        HStack(spacing: 2) {
+            Button {
+                selection = thread.id
+                toggleFavorite(thread)
+            } label: {
+                Image(systemName: thread.isFavorite ? "star.fill" : "star")
+                    .font(.system(size: CTKFont.badge, weight: .semibold))
+                    .foregroundStyle(thread.isFavorite ? CTKColor.favorite : Color.secondary)
+                    .frame(width: 20, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(thread.isFavorite ? "取消收藏" : "收藏")
+
+            Button {
+                selection = thread.id
+                requestDelete(thread)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: CTKFont.badge))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(thread.hasRounds ? "删除词条及其全部追问" : "删除这条记录")
+        }
+    }
+
+    /// 行右上角固定宽度：时间与快捷按钮叠在同一格里切换，宽度固定标题才不会忽宽忽窄
+    private static let rowActionWidth: CGFloat = 46
+
+    /// 关键词高亮文本：命中片段换强调色 + 加粗，其余保持原样；
+    /// 无关键词或无命中时退回原文（省掉一次富文本拼接）
+    private func highlightedText(_ text: String, font: Font) -> Text {
+        let segments = HistoryHighlight.segments(of: text, keywords: highlightKeywords)
+        guard segments.contains(where: \.isMatch) else { return Text(text).font(font) }
+        return segments.reduce(Text("")) { partial, segment in
+            partial + (segment.isMatch
+                ? Text(segment.text).font(font).bold().foregroundColor(Color.accentColor)
+                : Text(segment.text).font(font))
+        }
+    }
+
+    /// 删除词条统一走二次确认：会级联删掉全部追问且不可恢复
+    private func requestDelete(_ thread: HistoryListing.Thread) {
+        pendingDeletion = thread
+    }
+
+    /// 删除确认标题：含追问时把「连同追问一起删」写进标题，避免用户以为只删词条
+    private var deleteDialogTitle: String {
+        guard let thread = pendingDeletion else { return "删除这条记录？" }
+        return thread.hasRounds ? "删除词条及其 \(thread.rounds.count) 轮追问？" : "删除这条记录？"
+    }
+
+    /// 删除确认正文：带上词条名（长文本只给压缩后的首行），让用户确认删的是哪一条
+    private func deleteDialogMessage(for thread: HistoryListing.Thread) -> String {
+        let title = thread.hasLongTitle ? thread.compactTitle : thread.title
+        return "「\(title)」删除后无法恢复。"
     }
 
     /// 追问轮数胶囊：让「这一行背后还有对话」在列表层面可见，不用点开才知道
@@ -650,91 +888,105 @@ struct HistoryView: View {
     private func detailView(_ thread: HistoryListing.Thread) -> some View {
         let entry = thread.primaryEntry
         let source = entry.map(Self.presentation(of:))
-        return ScrollView {
-            VStack(alignment: .leading, spacing: CTKSpacing.xl) {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: CTKSpacing.m) {
-                        // 长文本词条只显示首行预览：整段原文交给下方可折叠的「原文」块，
-                        // 否则标题字号会把详情页上半屏撑满、按钮与元信息被挤到中部
-                        Text(thread.hasLongTitle ? thread.compactTitle : thread.title)
-                            .font(.title2.bold())
-                            .lineLimit(thread.hasLongTitle ? 2 : nil)
-                            .truncationMode(.tail)
-                            .textSelection(.enabled)
-                        Button {
-                            toggleFavorite(thread)
-                        } label: {
-                            Image(systemName: thread.isFavorite ? "star.fill" : "star")
-                                .font(.system(size: CTKFont.title))
-                                .foregroundStyle(thread.isFavorite ? CTKColor.favorite : Color.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help(thread.isFavorite ? "取消收藏" : "收藏")
-                        Spacer(minLength: 12)
-                        if let root = thread.root {
+        return ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: CTKSpacing.xl) {
+                    // 顶部锚点：切换条目时把详情滚回开头——SwiftUI 会复用同一个 ScrollView，
+                    // 不显式回顶就会停在上一条的滚动位置（读长文时最容易看错）
+                    Color.clear
+                        .frame(height: 0)
+                        .id(Self.detailTopID)
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: CTKSpacing.m) {
+                            // 长文本词条只显示首行预览：整段原文交给下方可折叠的「原文」块，
+                            // 否则标题字号会把详情页上半屏撑满、按钮与元信息被挤到中部
+                            Text(thread.hasLongTitle ? thread.compactTitle : thread.title)
+                                .font(.title2.bold())
+                                .lineLimit(thread.hasLongTitle ? 2 : nil)
+                                .truncationMode(.tail)
+                                .textSelection(.enabled)
                             Button {
-                                copy(root)
+                                toggleFavorite(thread)
                             } label: {
-                                Label("复制", systemImage: "doc.on.doc")
+                                Image(systemName: thread.isFavorite ? "star.fill" : "star")
+                                    .font(.system(size: CTKFont.title))
+                                    .foregroundStyle(thread.isFavorite ? CTKColor.favorite : Color.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help(thread.isFavorite ? "取消收藏" : "收藏")
+                            Spacer(minLength: 12)
+                            if let root = thread.root {
+                                Button {
+                                    copy(root)
+                                } label: {
+                                    Label("复制", systemImage: "doc.on.doc")
+                                }
+                                .buttonStyle(.bordered)
+                                .help("复制释义正文")
+                            }
+                            Button(role: .destructive) {
+                                requestDelete(thread)
+                            } label: {
+                                Label("删除", systemImage: "trash")
                             }
                             .buttonStyle(.bordered)
-                            .help("复制释义正文")
+                            .tint(.red)
+                            .help(thread.hasRounds ? "删除词条及其全部追问" : "删除这条记录")
                         }
-                        Button(role: .destructive) {
-                            delete(thread)
-                        } label: {
-                            Label("删除", systemImage: "trash")
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(.red)
-                        .help(thread.hasRounds ? "删除词条及其全部追问" : "删除这条记录")
-                    }
 
-                    HStack(spacing: CTKSpacing.m) {
-                        if let source, let entry {
-                            metaChip(systemImage: source.icon, text: source.label, color: source.color)
-                            metaChip(
-                                systemImage: "clock",
-                                text: entry.date.formatted(date: .abbreviated, time: .shortened),
-                                color: .secondary
-                            )
-                        }
-                        if thread.hasRounds {
-                            metaChip(
-                                systemImage: "text.bubble",
-                                text: "\(thread.rounds.count) 轮追问",
-                                color: .accentColor
-                            )
+                        HStack(spacing: CTKSpacing.m) {
+                            if let source, let entry {
+                                metaChip(systemImage: source.icon, text: source.label, color: source.color)
+                                metaChip(
+                                    systemImage: "clock",
+                                    text: entry.date.formatted(date: .abbreviated, time: .shortened),
+                                    color: .secondary
+                                )
+                            }
+                            if thread.hasRounds {
+                                metaChip(
+                                    systemImage: "text.bubble",
+                                    text: "\(thread.rounds.count) 轮追问",
+                                    color: .accentColor
+                                )
+                            }
                         }
                     }
-                }
 
-                // 长文本词条（翻译长文 / 整段选中）：原文默认折叠 4 行，完整内容可展开或复制；
-                // 不折叠的话整段原文会把下方的译文推到屏幕外，详情页读起来像在翻原文。
-                if let root = thread.root, thread.hasLongTitle {
-                    originalSection(text: root.term, threadID: thread.id)
-                }
+                    // 长文本词条（翻译长文 / 整段选中）：原文默认折叠 4 行，完整内容可展开或复制；
+                    // 不折叠的话整段原文会把下方的译文推到屏幕外，详情页读起来像在翻原文。
+                    if let root = thread.root, thread.hasLongTitle {
+                        originalSection(text: root.term, threadID: thread.id)
+                    }
 
-                // 释义正文落在浅色卡片里，与窗口底色拉开层次，长文阅读更聚焦。
-                // 词条被裁剪 / 删除后只剩追问，此时直接从对话读起
-                if let root = thread.root {
-                    MarkdownText(markdown: root.content)
-                        .padding(18)
-                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: CTKRadius.card))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: CTKRadius.card)
-                                .strokeBorder(Color.primary.opacity(0.07))
-                        )
-                }
+                    // 释义正文落在浅色卡片里，与窗口底色拉开层次，长文阅读更聚焦。
+                    // 词条被裁剪 / 删除后只剩追问，此时直接从对话读起
+                    if let root = thread.root {
+                        MarkdownText(markdown: root.content)
+                            .padding(18)
+                            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: CTKRadius.card))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: CTKRadius.card)
+                                    .strokeBorder(Color.primary.opacity(0.07))
+                            )
+                    }
 
-                if thread.hasRounds {
-                    conversationSection(thread.rounds)
+                    if thread.hasRounds {
+                        conversationSection(thread.rounds)
+                    }
                 }
+                .padding(CTKSpacing.xxl)
             }
-            .padding(CTKSpacing.xxl)
+            .background(Color(nsColor: .windowBackgroundColor))
+            .onChange(of: selection) { _ in
+                proxy.scrollTo(Self.detailTopID, anchor: .top)
+            }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
     }
+
+    /// 详情页顶部锚点 id（切换条目时回顶用）
+    private static let detailTopID = "history-detail-top"
 
     /// 多轮追问：按发生顺序排成对话卡片（旧 → 新），每轮可单独收藏 / 复制 / 删除
     private func conversationSection(_ rounds: [HistoryEntry]) -> some View {
@@ -909,34 +1161,46 @@ struct HistoryView: View {
     /// 侧栏开关自管显隐：原生开关在 AppKit 壳下曾整体不渲染，折叠后无法再展开。
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
-        ToolbarItem(placement: .navigation) {
-            Button {
-                withAnimation(.easeInOut(duration: CTKAnimation.normal)) {
-                    columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+        if page == .history {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    withAnimation(.easeInOut(duration: CTKAnimation.normal)) {
+                        columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+                    }
+                } label: {
+                    // 折叠后图标填实，直观区分「展开 / 已隐藏」两种状态
+                    Image(systemName: columnVisibility == .detailOnly ? "sidebar.left" : "sidebar.left.fill")
                 }
-            } label: {
-                // 折叠后图标填实，直观区分「展开 / 已隐藏」两种状态
-                Image(systemName: columnVisibility == .detailOnly ? "sidebar.left" : "sidebar.left.fill")
+                .help("显示 / 隐藏侧栏")
             }
-            .help("显示 / 隐藏侧栏")
-        }
-        ToolbarItemGroup {
-            Menu {
-                Button("CSV（表格 / 通用）") { export(format: .csv) }
-                Button("Anki TSV（导入卡片）") { export(format: .anki) }
-            } label: {
-                Label("导出", systemImage: "square.and.arrow.up")
-            }
-            .disabled(listing.visible.isEmpty)
-            .help("按当前筛选导出，所见即所得")
+            ToolbarItemGroup {
+                Menu {
+                    Button("CSV（表格 / 通用）") { export(format: .csv) }
+                    Button("Anki TSV（导入卡片）") { export(format: .anki) }
+                } label: {
+                    Label("导出", systemImage: "square.and.arrow.up")
+                }
+                .disabled(listing.visible.isEmpty)
+                .help("按当前筛选导出，所见即所得")
 
-            Button(role: .destructive) {
-                pendingClear = true
-            } label: {
-                Label("清空", systemImage: "trash")
+                Button(role: .destructive) {
+                    pendingClear = true
+                } label: {
+                    Label("清空", systemImage: "trash")
+                }
+                .disabled(entries.isEmpty)
+                .help("清空全部历史记录（需确认）")
             }
-            .disabled(entries.isEmpty)
-            .help("清空全部历史记录（需确认）")
+        }
+    }
+
+    /// ⌘F 只在历史页生效，热力图页不承接无关的搜索快捷键；⌘1 / ⌘2 两个页面通用
+    @ViewBuilder
+    private var pageShortcutCatcher: some View {
+        ZStack {
+            if page == .history { shortcutCatcher }
+            pageShortcutButton(.history, key: "1")
+            pageShortcutButton(.heatmap, key: "2")
         }
     }
 
@@ -944,6 +1208,15 @@ struct HistoryView: View {
     private var shortcutCatcher: some View {
         Button("") { searchFocused = true }
             .keyboardShortcut("f", modifiers: .command)
+            .opacity(0)
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
+    }
+
+    /// ⌘1 / ⌘2 切换页面（隐藏按钮承接快捷键）
+    private func pageShortcutButton(_ target: Page, key: Character) -> some View {
+        Button("") { page = target }
+            .keyboardShortcut(KeyEquivalent(key), modifiers: .command)
             .opacity(0)
             .frame(width: 0, height: 0)
             .accessibilityHidden(true)
@@ -973,6 +1246,7 @@ struct HistoryView: View {
     /// 重算一次性派生结果（数据 / 筛选 / 收藏开关变化时调用）
     private func rebuildListing() {
         listing = HistoryListing(entries: entries, filter: filter, favoritesOnly: favoritesOnly)
+        highlightKeywords = HistoryHighlight.keywords(from: appliedQuery)
     }
 
     /// 搜索防抖：停顿 150ms 后才应用关键词；清空 / 重置走立即路径不受此限
@@ -1021,6 +1295,28 @@ struct HistoryView: View {
     }
 
     // MARK: - 行为
+
+    /// 从热力图日清单回到完整详情：用未筛选列表恢复词条与追问的线程归属，
+    /// 再写入手动 selection，避免引入第二套选中机制或让追问定位成孤儿记录。
+    private func openFromHeatmap(_ entry: HistoryEntry) {
+        resetFilter()
+        let allListing = HistoryListing(entries: entries, filter: HistoryFilter(), favoritesOnly: false)
+        guard let thread = allListing.thread(containing: entry.id) else {
+            showNotice("未找到对应的历史记录", isError: true)
+            return
+        }
+        listing = allListing
+        highlightKeywords = []
+        selection = thread.id
+        if let section = allListing.sections.first(where: { section in
+            section.threads.contains(where: { $0.id == thread.id })
+        }) {
+            collapsedDays.remove(section.id)
+        }
+        columnVisibility = .all
+        page = .history
+        DispatchQueue.main.async { listProxy?.scrollTo(thread.id, anchor: .center) }
+    }
 
     /// 导出格式：CSV 通用 / Anki TSV 可直接导入 Anki。
     /// 文件名 / 扩展名 / MIME 集中在枚举上，保存面板与写文件只问枚举，不再散落三元判断。
@@ -1145,6 +1441,28 @@ struct HistoryView: View {
     }
 
     // MARK: - 展示辅助
+
+    /// 历史窗口内部页面；分段切换不改变原菜单与 ⌘Y 入口
+    private enum Page: String, CaseIterable, Identifiable {
+        case history
+        case heatmap
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .history: return "历史记录"
+            case .heatmap: return "学习热力图"
+            }
+        }
+
+        /// 分段控件上的图标
+        var icon: String {
+            switch self {
+            case .history: return "clock.arrow.circlepath"
+            case .heatmap: return "calendar"
+            }
+        }
+    }
 
     /// 来源在界面上的三要素：图标 / 文案 / 颜色一次算出，
     /// 同一条目在行与详情里只推导一次，徽标与胶囊共享同一份结果（避免 `sourceColor` 一行调两遍）

@@ -191,6 +191,45 @@ struct HistoryListing {
         sections.flatMap { collapsedDays.contains($0.id) ? [] : $0.threads }
     }
 
+    /// 按任意一条原始记录反查所属线程：热力图日清单可能点中追问，不能只按线程根 id 查
+    func thread(containing entryID: HistoryEntry.ID) -> Thread? {
+        threads.first { thread in
+            thread.entries.contains(where: { $0.id == entryID })
+        }
+    }
+
+    /// 线程所属的日期分组 id：键盘 ← / → 折叠、展开当前选中项所在分组时用
+    func sectionID(containing threadID: HistoryEntry.ID) -> Date? {
+        sections.first { section in
+            section.threads.contains { $0.id == threadID }
+        }?.id
+    }
+
+    /// 折叠某个分组后，原选中项若被藏进折叠组，返回应接管的可见行：
+    /// 优先取紧邻其后的可见行（更旧），没有再退到剩余可见行的最后一条。
+    /// 选中项本来就可见时原样返回；全部折叠导致无可见行时返回 nil（保持原选中，详情不闪）。
+    ///
+    /// - Parameters:
+    ///   - collapsedDays: 折叠「之前」的折叠集合（不含本次要折叠的 sectionID）
+    func fallbackSelection(
+        hiding sectionID: Date,
+        current: HistoryEntry.ID,
+        collapsedDays: Set<Date>
+    ) -> HistoryEntry.ID? {
+        var after = collapsedDays
+        after.insert(sectionID)
+        let remaining = visibleThreads(collapsedDays: after)
+        guard !remaining.contains(where: { $0.id == current }) else { return current }
+        guard !remaining.isEmpty else { return nil }
+
+        // 用折叠前的顺序定位原选中项，再在剩余可见行里找它的下一条
+        let before = visibleThreads(collapsedDays: collapsedDays)
+        let hiddenIndex = before.firstIndex { $0.id == current } ?? -1
+        let order = Dictionary(uniqueKeysWithValues: before.enumerated().map { ($1.id, $0) })
+        let next = remaining.first { (order[$0.id] ?? Int.max) > hiddenIndex }
+        return (next ?? remaining.last)?.id
+    }
+
     /// 旧数据（没有 threadID）的归属推导：追问正文首行是「_针对：<选中文本>_」，
     /// 取它之前最近一条同名词条；摘要超长会被截断成「…」结尾，此时按词条名前缀兜底。
     private static func legacyParent(

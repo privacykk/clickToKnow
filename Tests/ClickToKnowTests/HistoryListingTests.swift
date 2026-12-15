@@ -205,6 +205,60 @@ final class HistoryListingTests: XCTestCase {
         XCTAssertTrue(thread.hasLongTitle)
         XCTAssertEqual(thread.compactTitle, String(repeating: "长", count: 80) + "…")
     }
+
+    /// 键盘 ← / → 需要知道选中项属于哪个分组；未知 id 不误判到别的分组
+    func test_sectionIDContainingThread() {
+        let entries = [
+            entry("a", offset: -60),                    // 今天
+            entry("c", offset: -86_400),                // 昨天
+        ]
+        let listing = HistoryListing(
+            entries: entries, filter: HistoryFilter(), favoritesOnly: false,
+            calendar: calendar, now: now
+        )
+        let today = listing.sections[0]
+        XCTAssertEqual(listing.sectionID(containing: today.threads[0].id), today.id)
+        XCTAssertNil(listing.sectionID(containing: UUID()))
+    }
+
+    /// 折叠分组后接管选中：优先取紧邻其后的可见行，没有再退到剩余最后一条
+    func test_fallbackSelectionAfterCollapsingSection() {
+        let entries = [
+            entry("a", offset: -60),                    // 今天
+            entry("b", offset: -3600),                  // 今天
+            entry("c", offset: -86_400),                // 昨天
+            entry("d", offset: -5 * 86_400),            // 更早
+        ]
+        let listing = HistoryListing(
+            entries: entries, filter: HistoryFilter(), favoritesOnly: false,
+            calendar: calendar, now: now
+        )
+        let today = listing.sections[0]
+        let yesterday = listing.sections[1]
+        let todayB = today.threads[1]
+
+        // 折叠今天：选中 b 被藏起来，接管到下一条可见行 c
+        XCTAssertEqual(
+            listing.fallbackSelection(hiding: today.id, current: todayB.id, collapsedDays: []),
+            yesterday.threads[0].id
+        )
+        // 选中项本来就不在被折叠的分组里：原样返回
+        XCTAssertEqual(
+            listing.fallbackSelection(hiding: today.id, current: yesterday.threads[0].id, collapsedDays: []),
+            yesterday.threads[0].id
+        )
+        // 折叠最后一个分组：没有更旧的可见行，退到剩余可见行的最后一条
+        let last = listing.sections[2]
+        XCTAssertEqual(
+            listing.fallbackSelection(hiding: last.id, current: last.threads[0].id, collapsedDays: []),
+            yesterday.threads[0].id
+        )
+        // 全部折叠：无可见行，返回 nil（调用方保留原选中，详情不闪）
+        let all = Set(listing.sections.map(\.id))
+        XCTAssertNil(
+            listing.fallbackSelection(hiding: today.id, current: todayB.id, collapsedDays: all)
+        )
+    }
 }
 
 /// HistoryFilter 词条命中短路优化：语义必须与逐项 OR 完全一致
@@ -383,6 +437,20 @@ final class HistoryThreadGroupingTests: XCTestCase {
         XCTAssertEqual(listing.threads.count, 1)
         XCTAssertTrue(listing.threads.first?.isFavorite == true)
         XCTAssertEqual(listing.visible.map(\.term), ["有什么优势", "helm"], "整组可见")
+    }
+
+    /// 热力图日清单可按词条或任意一轮追问反查同一线程；未知 id 不误选其他记录
+    func test_threadContainingEntryFindsRootAndRound() {
+        let word = root("Antigravity", offset: -300)
+        let followUp = round("有什么优势", about: "Antigravity", threadID: word.id, offset: -200)
+        let listing = HistoryListing(
+            entries: [followUp, word], filter: HistoryFilter(), favoritesOnly: false,
+            calendar: calendar, now: now
+        )
+
+        XCTAssertEqual(listing.thread(containing: word.id)?.id, word.id)
+        XCTAssertEqual(listing.thread(containing: followUp.id)?.id, word.id)
+        XCTAssertNil(listing.thread(containing: UUID()))
     }
 
     /// 正文标记的写入 / 解析 / 去标记三条路径必须互相自洽（摘要含下划线也不能切错）
